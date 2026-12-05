@@ -1,0 +1,571 @@
+"""Read public product pages and extract comparable facts by explicit rules."""
+
+import argparse
+import asyncio
+import io
+import json
+import os
+import re
+import ssl
+from dataclasses import dataclass, field
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+
+
+PARAMETERS = {
+    "issue": "Стоимость выпуска",
+    "service": "Тариф обслуживания",
+    "offers": "Акции",
+    "designs": "Количество дизайнов",
+}
+
+
+@dataclass(frozen=True)
+class Bank:
+    name: str
+    product: str
+    url: str
+    domains: tuple[str, ...]
+    product_pattern: str
+
+
+BANKS = {
+    "vtb": Bank("ВТБ", "Дебетовая карта «Мир»",
+                "https://www.vtb.ru/personal/karty/debetovye/multikarta/",
+                ("vtb.ru",), r"мультикарт|дебетов[а-я ]{0,8}карт.{0,8}мир|мир.{0,8}дебетов"),
+    "sber": Bank("Сбер", "СберКарта",
+                 "https://www.sberbank.ru/ru/person/bank_cards/debit/sberkarta",
+                 ("sberbank.ru", "sber.ru"), r"сбер\s*карт"),
+    "alfa": Bank("Альфа-Банк", "Альфа-Карта",
+                 "https://alfabank.ru/everyday/debit-cards/alfacard/",
+                 ("alfabank.ru",), r"альфа[\s‑–-]*карт"),
+    "tbank": Bank("Т-Банк", "Black",
+                  "https://www.tbank.ru/cards/debit-cards/tinkoff-black/",
+                  ("tbank.ru", "tinkoff.ru"), r"\bblack\b"),
+}
+
+MISSING = {"status": "unconfirmed", "value": "Не удалось подтвердить", "evidence": ""}
+UNAVAILABLE = {"status": "unavailable", "value": "Источник недоступен", "evidence": ""}
+PRICE = r"(?:\d[\d \u00a0\u202f]*(?:[.,]\d{1,2})?\s*(?:₽|руб\.?))"
+FREE = r"(?:бесплатн[а-я]*|без\s+комиссии|без\s+платы)"
+ISSUE = re.compile(r"(?:первичный\s+)?выпуск(?:\s+(?:основной|дебетовой|пластиковой))*\s+карт[а-я]*", re.I)
+SERVICE = re.compile(r"^(?:(?:плата|комиссия)\s+за\s+)?обслуживание\b|\bза\s+обслуживание\b", re.I)
+OFFER = re.compile(r"\b(?:акци[яиюей]|розыгрыш[а-я]*|промокод[а-я]*|спецпредложение|выиграйте|выигрывайте|как получить скидку)\b", re.I)
+DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
+DESIGN = re.compile(r"\b(?:дизайн(?:ов|а)?|вариант(?:ов|а)?\s+оформления)\b", re.I)
+
+
+@dataclass
+class Snapshot:
+    url: str
+    text: str
+    links: list[tuple[str, str]] = field(default_factory=list)
+    designs: list[str] = field(default_factory=list)
+    headings: list[tuple[str, str]] = field(default_factory=list)
+
+
+class SourceHTTPError(RuntimeError):
+    def __init__(self, status):
+        prefix = "Сайт ограничил доступ" if status in {401, 403, 429} else "Сайт вернул ошибку"
+        super().__init__(f"{prefix} (HTTP {status})")
+
+
+def allowed_url(url, bank):
+    p = urlsplit(url)
+    host = p.hostname or ""
+    return (
+        p.scheme == "https"
+        and p.username is None
+        and p.port in (None, 443)
+        and any(host == d or host.endswith("." + d) for d in bank.domains)
+    )
+
+
+class BankRedirects(HTTPRedirectHandler):
+    def __init__(self, bank):
+        self.bank = bank
+
+    def redirect_request(self, req, fp, code, message, headers, new_url):
+        if not allowed_url(new_url, self.bank):
+            raise HTTPError(new_url, code, "Ссылка ведёт за пределы доменов банка", headers, fp)
+        return super().redirect_request(req, fp, code, message, headers, new_url)
+
+
+@lru_cache(maxsize=1)
+def source_trust():
+    cert_path = Path(__file__).with_name("certificates") / "bank-ca.pem"
+    trust = ssl.create_default_context()
+    trust.load_verify_locations(cert_path)
+    return trust
+
+
+def verified_fetch(bank, url, method="GET", headers=None, max_bytes=5_000_000):
+    """Trust the official Russian CA only for permitted, public bank requests."""
+    if not allowed_url(url, bank) or method not in {"GET", "HEAD"}:
+        raise ValueError("Недопустимый адрес источника")
+    opener = build_opener(HTTPSHandler(context=source_trust()), BankRedirects(bank))
+    request = Request(url, method=method, headers={"Accept-Encoding": "identity", **(headers or {})})
+    with opener.open(request, timeout=7) as response:
+        data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("Превышен размер источника")
+        allowed_headers = {"content-type", "content-encoding", "access-control-allow-origin",
+                           "content-security-policy", "x-content-type-options"}
+        response_headers = {k.lower(): v for k, v in response.headers.items()
+                            if k.lower() in allowed_headers}
+        return response.status, response_headers, data
+
+
+def distinct(items):
+    return list(dict.fromkeys(items))
+
+
+def clean(text):
+    return " ".join(text.split())
+
+
+def evidence(value, fragment):
+    return {"status": "confirmed", "value": clean(value)[:520], "evidence": clean(fragment)[:600]}
+
+
+def bundled_free_card_fees(lines):
+    for i, line in enumerate(lines):
+        if not (ISSUE.search(line) or re.match(r"[—–-]?\s*выпуск,\s*обслуживание", line, re.I)):
+            continue
+        if "обслужив" not in line.casefold():
+            continue
+        for marker in reversed(lines[max(0, i - 2):i]):
+            if re.fullmatch(r"вс[её]\s+бесплатно[.!]?", marker, re.I):
+                return f"{marker} {line}"
+    return ""
+
+
+def find_price(lines, label, *, issue=False):
+    for i, line in enumerate(lines):
+        if not label.search(line) or len(line) > 160:
+            continue
+        if issue and re.search(r"перевыпуск|дополнительн", line, re.I):
+            continue
+        following = lines[i + 1:i + (2 if issue else 5)]
+        if issue and following and not re.fullmatch(rf"{FREE}|{PRICE}\s*", following[0], re.I):
+            following = []
+        if not issue:
+            following = [
+                s for s in following
+                if re.match(rf"{FREE}|{PRICE}|если\b|при\b|иначе\b|в прочих\b|в остальных\b|да[л]ее\b|без условий", s, re.I)
+            ]
+        fragment = " ".join([line, *following])
+        if issue:
+            amount = re.search(PRICE, fragment, re.I)
+            if amount and not re.search(r"кэшб[еэ]к|покупк|перевыпуск|доставк", fragment, re.I):
+                return evidence(amount.group(), fragment)
+            if re.search(FREE, fragment, re.I):
+                conditional = re.search(r"\b(?:если|при|только)\b", fragment, re.I)
+                return evidence("0 ₽ при условиях" if conditional else "0 ₽", fragment)
+        elif re.search(rf"{PRICE}|{FREE}", fragment, re.I):
+            return evidence(fragment, fragment)
+    return None
+
+
+def dated_offer(title, nearby, now):
+    line = clean(nearby)
+    dates = DATE.findall(line)
+    if not dates:
+        return f"{title} · срок не указан"
+    try:
+        end = datetime.strptime(dates[-1].replace("/", "."), "%d.%m.%Y").date()
+        start = datetime.strptime(dates[0].replace("/", "."), "%d.%m.%Y").date() if len(dates) > 1 else None
+    except ValueError:
+        return f"{title} · срок не подтверждён"
+    if end < now.date() or (start and start > now.date()):
+        return None
+    return f"{title} · до {end:%d.%m.%Y}"
+
+
+def extract_offers(page, now):
+    offers = []
+    excerpts = []
+    for title, nearby in page.headings:
+        title = clean(title)
+        if len(title) < 12 or not OFFER.search(title):
+            continue
+        entry = dated_offer(title, nearby, now)
+        if entry:
+            offers.append(entry)
+            excerpts.append(clean(nearby)[:200] or title)
+    if offers:
+        return evidence(" • ".join(distinct(offers)[:3]), " • ".join(excerpts[:3]))
+    return None
+
+
+def extract_designs(page):
+    choices = distinct(clean(x).casefold() for x in page.designs if clean(x))
+    if choices:
+        return evidence(f"{len(choices)}", "Варианты в форме оформления: " + ", ".join(choices))
+    for line in page.text.splitlines():
+        if DESIGN.search(line) and re.search(r"\b(?:цифров|коллекц|стикер)", line, re.I):
+            continue
+        match = re.search(r"(?:выберите|на\s+выбор)\s+(\d{1,2})\s+дизайн(?:а|ов)?\b", line, re.I)
+        if match and "карт" in line.casefold():
+            return evidence(match.group(1), line)
+    return None
+
+
+def extract(page, keys, now):
+    lines = [clean(line) for line in page.text.splitlines() if clean(line)]
+    bundled = bundled_free_card_fees(lines)
+    rules = {
+        "issue": lambda: evidence("0 ₽", bundled) if bundled else find_price(lines, ISSUE, issue=True),
+        "service": lambda: evidence("Бесплатно", bundled) if bundled else find_price(lines, SERVICE),
+        "offers": lambda: extract_offers(page, now),
+        "designs": lambda: extract_designs(page),
+    }
+    results = {}
+    for key in keys:
+        result = rules[key]()
+        if result:
+            results[key] = {**result, "source": page.url}
+    return results
+
+
+def document_links(page, bank, missing):
+    candidates = []
+    for name, href in page.links:
+        url = urljoin(page.url, href)
+        if not allowed_url(url, bank) or url.split("#")[0] == page.url.split("#")[0]:
+            continue
+        name = clean(name)
+        target = urlsplit(url)
+        score = 0
+        if {"issue", "service"}.intersection(missing):
+            if re.search(r"тариф|подробн\w+\s+услови|условия обслуживания|условия по карт|стоимость выпуска|\bpdf\b", name, re.I):
+                score = 4
+            elif re.search(r"/tariffs?(?:/|$)|\.pdf$", target.path, re.I):
+                score = 2 if re.search(r"тариф|услови", name, re.I) else 0
+        if "designs" in missing and (
+            re.search(r"выбр\w*\s+дизайн|оформ\w*\s+карту", name, re.I)
+            or re.search(r"/order(?:/|$)", target.path, re.I)
+        ):
+            score = max(score, 3)
+        if score:
+            if target.path.startswith(urlsplit(bank.url).path.rstrip("/") + "/"):
+                score += 4
+            candidates.append((-score, url))
+    return distinct(url for _, url in sorted(candidates))[:3]
+
+
+DOM_FIELDS = r"""() => {
+    const root = document.querySelector('main') || document.body;
+    const nodes = [...root.querySelectorAll('h1,h2,h3,h4,h5,[role=heading]')];
+    const designTitle = /выб(?:ерите|ор)\s+(?:свой\s+)?дизайн|дизайн\s+карты/i;
+    const designs = [];
+    for (const title of nodes) {
+        if (!designTitle.test(title.innerText || '') || /цифров/i.test(title.innerText)) continue;
+        const group = title.closest('fieldset,[role=radiogroup]') || title.parentElement?.parentElement;
+        if (!group || /цифров/i.test(group.innerText || '')) continue;
+        for (const item of group.querySelectorAll('input[type=radio],[role=radio],[role=option]')) {
+            if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
+            const label = item.getAttribute('aria-label') || item.labels?.[0]?.innerText ||
+                item.innerText || item.getAttribute('title') || '';
+            if (label.trim()) designs.push(label.trim());
+        }
+    }
+    return {
+        text: root.innerText || '',
+        links: [...root.querySelectorAll('a[href]')].map(a => [a.innerText || a.getAttribute('aria-label') || '', a.href]),
+        designs,
+        headings: nodes.map(n => [n.innerText || '', (n.parentElement?.innerText || '').slice(0, 420)])
+    };
+}"""
+
+
+async def read_html(context, bank, url):
+    page = await context.new_page()
+    try:
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=10_000)
+        if not response or not allowed_url(page.url, bank):
+            raise RuntimeError("Страница недоступна")
+        if response.status >= 400:
+            raise SourceHTTPError(response.status)
+        # If only a shell is available, wait briefly for site scripts to render the product.
+        await page.locator("body").wait_for(timeout=2_000)
+        dom = await page.evaluate(DOM_FIELDS)
+        if not re.search(bank.product_pattern, clean(dom["text"][:150_000]), re.I):
+            await page.wait_for_timeout(650)
+            dom = await page.evaluate(DOM_FIELDS)
+        return Snapshot(page.url, dom["text"][:180_000], dom["links"], dom["designs"], dom["headings"])
+    finally:
+        await page.close()
+
+
+def pdf_text(data):
+    import pdfplumber
+
+    fragments = []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages[:10]:
+            text = page.extract_text() or ""
+            fragments.append(text)
+            for table in page.extract_tables():
+                for row in table:
+                    fragments.append(" ".join(clean(cell) for cell in row if cell))
+    return "\n".join(fragments)
+
+
+def sber_tariff_values(data, url, keys):
+    import pdfplumber
+
+    def page_for(document, entries, prefix):
+        entry = next((line for line in entries if line.startswith(prefix + " ")), "")
+        number = re.search(r"\s(\d{1,2})\s*$", entry)
+        if not number or not 1 <= int(number.group(1)) <= len(document.pages):
+            return None
+        return document.pages[int(number.group(1)) - 1]
+
+    def rows(page):
+        return [
+            (clean(" ".join(cell for cell in row[:-1] if cell)), clean(row[-1] or ""))
+            for table in page.extract_tables() for row in table if len(row) >= 2
+        ]
+
+    with pdfplumber.open(io.BytesIO(data)) as doc:
+        if len(doc.pages) < 2:
+            return {}, []
+        front = clean(doc.pages[0].extract_text() or "")
+        if not front.startswith("Дебетовые карты и Платёжный счёт"):
+            return {}, []
+        entries = (doc.pages[1].extract_text() or "").splitlines()
+        card_page = page_for(doc, entries, "ТП-231П")
+        if card_page is None:
+            return {}, []
+        card_text = clean(card_page.extract_text() or "")
+        if "МИР СберКарта для Платежных счетов" not in card_text or "ТП-231П" not in card_text:
+            return {}, []
+        tariff_rows = rows(card_page)
+        card_url = f"{url}#page={card_page.page_number}"
+        values, sources = {}, []
+        if "issue" in keys:
+            for label, amount in tariff_rows:
+                if label == "1.1.1. пластик" and re.fullmatch(PRICE, amount, re.I):
+                    values["issue"] = {
+                        **evidence(re.sub(r"\s*руб\.?$", " ₽", amount, flags=re.I), f"ТП-231П, {label}: {amount}"),
+                        "source": card_url,
+                    }
+                    sources.append(card_url)
+                    break
+        if "service" in keys:
+            card_rate = next(
+                (rate for label, rate in tariff_rows
+                 if "2.1.1." in label and "СберКарта 3.0" in label and rate == "без комиссии"),
+                "",
+            )
+            account_page = page_for(doc, entries, "ТП-3001")
+            if card_rate and account_page is not None and "ТП-3001" in card_text:
+                account_rows = rows(account_page)
+                for label, rate in account_rows:
+                    condition = re.search(r"при выпуске карты МИР СберКарта с \d{2}\.\d{2}\.\d{4}", label, re.I)
+                    if label.startswith("1.1.1.") and rate == "без комиссии" and condition:
+                        account_url = f"{url}#page={account_page.page_number}"
+                        values["service"] = {
+                            **evidence(
+                                "Карта — без комиссии. Платёжный счёт — без комиссии для СберКарты 3.0.",
+                                f"ТП-231П, основная СберКарта 3.0: {card_rate}. ТП-3001: {rate} {condition[0]}.",
+                            ),
+                            "source": card_url,
+                        }
+                        sources.extend([card_url, account_url])
+                        break
+        return values, distinct(sources)
+
+
+def complete_sber_tariffs(bank, result, keys, now):
+    missing = {key for key in keys if key in {"issue", "service"}
+               and result["cells"][key]["status"] != "confirmed"}
+    if not missing:
+        return result
+    url = ("https://digital.sber.ru/common/img/uploaded/files/pdf/person/"
+           f"bank_cards/debetovye_karty_tarify_{now:%m_%Y}.pdf")
+    try:
+        _, _, data = verified_fetch(bank, url)
+        if data.startswith(b"%PDF"):
+            values, sources = sber_tariff_values(data, url, missing)
+            result["cells"].update(values)
+            result["sources"] = distinct(result["sources"] + sources)
+    except (OSError, ValueError):
+        pass
+    return result
+
+
+async def read_pdf(context, bank, url, verified):
+    if verified:
+        _, _, data = await asyncio.to_thread(verified_fetch, bank, url)
+    else:
+        response = await context.request.get(url, timeout=7_000, max_redirects=0)
+        if not response.ok or not allowed_url(response.url, bank):
+            return None
+        content_length = response.headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > 5_000_000:
+            return None
+        data = await response.body()
+    if not data.startswith(b"%PDF") or len(data) > 5_000_000:
+        return None
+    return Snapshot(url, (await asyncio.to_thread(pdf_text, data))[:180_000])
+
+
+def missing_result(bank, keys, issue="Сайт банка недоступен"):
+    return {"cells": {key: {**UNAVAILABLE} for key in keys}, "sources": [bank.url], "issue": issue}
+
+
+async def collect_bank(browser, bank, keys, now):
+    context = await browser.new_context(locale="ru-RU", service_workers="block")
+    use_verified_transport = False
+    connections = asyncio.Semaphore(4)
+    remaining_resources = 18
+
+    async def route_request(route):
+        nonlocal remaining_resources
+        req = route.request
+        if not allowed_url(req.url, bank) or req.resource_type in {"font", "media", "image"}:
+            await route.abort()
+            return
+        if not use_verified_transport:
+            await route.continue_()
+            return
+        if req.resource_type != "document":
+            if remaining_resources <= 0:
+                await route.abort()
+                return
+            remaining_resources -= 1
+        allowed = {"accept", "accept-language", "user-agent"}
+        headers = {k: v for k, v in req.headers.items() if k in allowed}
+        try:
+            async with connections:
+                status, received, body = await asyncio.to_thread(
+                    verified_fetch, bank, req.url, req.method, headers,
+                )
+        except HTTPError as exc:
+            if 400 <= exc.code <= 599:
+                await route.fulfill(status=exc.code, body="")
+            else:
+                await route.abort()
+            return
+        except (ValueError, OSError):
+            await route.abort()
+            return
+        await route.fulfill(status=status, headers=received, body=body)
+
+    await context.route("**/*", route_request)
+    try:
+        try:
+            landing = await read_html(context, bank, bank.url)
+        except SourceHTTPError as exc:
+            return missing_result(bank, keys, str(exc))
+        except Exception as exc:
+            if "ERR_CERT" not in str(exc):
+                return missing_result(bank, keys)
+            use_verified_transport = True
+            try:
+                landing = await read_html(context, bank, bank.url)
+            except SourceHTTPError as exc:
+                return missing_result(bank, keys, str(exc))
+            except Exception:
+                return missing_result(bank, keys, "Не удалось загрузить страницу по HTTPS")
+        page_text = clean(landing.text)
+        if "проблема при открытии сайта Сбербанка" in page_text and "сертификат" in page_text:
+            return missing_result(bank, keys, "Сайт вернул служебную страницу с предупреждением о сертификатах")
+        if not re.search(bank.product_pattern, page_text, re.I):
+            return {"cells": {key: {**MISSING} for key in keys}, "sources": [landing.url],
+                    "issue": "Не удалось прочитать страницу продукта"}
+        cells = extract(landing, keys, now)
+        links = document_links(landing, bank, set(keys) - cells.keys())
+        sources = [landing.url]
+        for url in links:
+            missing = set(keys) - cells.keys()
+            if not missing:
+                break
+            try:
+                path = urlsplit(url).path.lower()
+                page = await (
+                    read_pdf(context, bank, url, use_verified_transport)
+                    if path.endswith(".pdf") or path.rstrip("/").endswith("/download")
+                    else read_html(context, bank, url)
+                )
+                if not page:
+                    continue
+                matches_card = re.search(bank.product_pattern, clean(page.text), re.I)
+                if not matches_card:
+                    continue
+                found = extract(page, missing, now)
+                if found:
+                    cells.update(found)
+                    sources.append(page.url)
+            except Exception:
+                continue
+        return {"cells": {key: cells.get(key, {**MISSING}) for key in keys},
+                "sources": distinct(sources), "issue": ""}
+    finally:
+        await context.close()
+
+
+async def collect_live(bank_ids, keys, now):
+    from playwright.async_api import async_playwright
+
+    options = {}
+    if os.environ.get("MVP_BROWSER_CHANNEL"):
+        options["channel"] = os.environ["MVP_BROWSER_CHANNEL"]
+    if os.environ.get("MVP_CHROMIUM_SANDBOX") == "1":
+        options["chromium_sandbox"] = True
+    browser_limit = asyncio.Semaphore(2)
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(**options)
+        try:
+            async def visit(bank_id):
+                bank = BANKS[bank_id]
+                async with browser_limit:
+                    try:
+                        outcome = await asyncio.wait_for(collect_bank(browser, bank, keys, now), timeout=24)
+                    except (TimeoutError, RuntimeError):
+                        outcome = missing_result(bank, keys)
+                    if bank_id == "sber":
+                        return await asyncio.to_thread(complete_sber_tariffs, bank, outcome, keys, now)
+                    return outcome
+
+            results = await asyncio.gather(*(visit(bank_id) for bank_id in bank_ids))
+            return dict(zip(bank_ids, results))
+        finally:
+            await browser.close()
+
+
+def collect(bank_ids, keys, now, training=False):
+    if training:
+        return {
+            bank_id: {
+                "cells": {
+                    key: evidence(value, "Вымышленная учебная запись")
+                    for key, value in {
+                        "issue": f"{number * 100} ₽", "service": f"{number * 50} ₽ в месяц",
+                        "offers": "Учебное предложение · срок не указан", "designs": str(number + 2),
+                    }.items() if key in keys
+                },
+                "sources": [], "issue": "",
+            }
+            for number, bank_id in enumerate(bank_ids)
+        }
+    return asyncio.run(collect_live(bank_ids, keys, now))
+
+
+if __name__ == "__main__":
+    from zoneinfo import ZoneInfo
+
+    parser = argparse.ArgumentParser(description="Проверка официальных страниц банков")
+    parser.add_argument("banks", nargs="*", metavar="BANK", help="vtb, sber, alfa, tbank")
+    args = parser.parse_args()
+    if not set(args.banks) <= BANKS.keys():
+        parser.error("Допустимые банки: vtb, sber, alfa, tbank")
+    print(json.dumps(collect(args.banks or list(BANKS), list(PARAMETERS),
+                             datetime.now(ZoneInfo("Europe/Moscow"))),
+                     ensure_ascii=False, indent=2))

@@ -1,0 +1,27 @@
+{% extends "reports/base.html" %}
+{% block title %}Метрики · Сравнение карт{% endblock %}
+{% block content %}
+<div class="heading"><h1>Метрики</h1><p>Показатели по вашим отчётам и исходные записи для сверки.</p></div>
+<nav class="tabs" aria-label="Тип отчётов">
+  <a href="{% url 'metrics' %}" {% if not training %}aria-current="page"{% endif %}>Фактические</a>
+  <a href="{% url 'metrics' %}?mode=training" {% if training %}aria-current="page"{% endif %}>Учебные</a>
+</nav>
+<div class="metric-grid">
+  <section class="card metric">
+    <h2>Сохранённые отчёты</h2><strong>{{ count }}</strong>
+    <p>Число уникальных отчётов с событием «Отчёт сохранён».</p>
+  </section>
+  <section class="card metric">
+    <h2>Полнота последнего отчёта</h2>
+    <strong>{% if total %}{{ percent }}%{% else %}—{% endif %}</strong>
+    <p>Подтверждённые значения, делённые на все выбранные сочетания банка и параметра.</p>
+    {% if latest %}<a href="{% url 'report' latest.pk %}">{{ confirmed }} из {{ total }} · открыть отчёт</a>{% endif %}
+  </section>
+</div>
+<section class="history">
+  <h2>События сохранения</h2>
+  {% for event in sources %}
+  <a class="history-row" href="{% url 'report' event.report.pk %}"><span>{{ event.happened_at|date:"d.m.Y · H:i:s" }} МСК</span><span>Отчёт сохранён</span><span>Открыть →</span></a>
+  {% empty %}<p class="muted">Событий сохранения пока нет.</p>{% endfor %}
+</section>
+{% endblock %}

@@ -1,0 +1,21 @@
+{% extends "reports/base.html" %}
+{% block title %}{% if register %}Регистрация{% else %}Вход{% endif %} · Сравнение карт{% endblock %}
+{% block content %}
+<section class="auth card">
+  <h1>{% if register %}Создать учётную запись{% else %}Вход{% endif %}</h1>
+  {% if not register %}<p class="muted">Войдите, чтобы сравнить условия дебетовых карт и открыть свои отчёты.</p>{% endif %}
+  <form method="post" class="auth-form">
+    {% csrf_token %}
+    {{ form.non_field_errors }}
+    {% for field in form %}
+      <div class="field">{{ field.label_tag }}{{ field }}{{ field.errors }}</div>
+    {% endfor %}
+    <button class="button">{% if register %}Зарегистрироваться{% else %}Войти{% endif %}</button>
+  </form>
+  {% if register %}
+    <p class="auth-note">Есть учётная запись? <a href="{% url 'login' %}">Войти</a></p>
+  {% else %}
+    <p class="auth-note">Впервые здесь? <a href="{% url 'register' %}">Зарегистрироваться</a></p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,48 @@
+{% extends "reports/base.html" %}
+{% block title %}Отчёты · Сравнение карт{% endblock %}
+{% block content %}
+<div class="heading">
+  <h1>Сравнение дебетовых карт</h1>
+  <p>Выберите банки и параметры для проверки на официальных сайтах.</p>
+</div>
+<form class="card selection-form" action="{% url 'start_report' %}" method="post" data-report-form>
+  {% csrf_token %}
+  <input type="hidden" name="key" value="{{ key }}">
+  <div class="choices">
+    <fieldset>
+      <legend>Банки</legend>
+      {% for id, bank in banks.items %}
+      <label class="choice"><input type="checkbox" name="bank" value="{{ id }}" checked>
+        <span><strong>{{ bank.name }}</strong><small>{{ bank.product }}</small></span>
+      </label>
+      {% endfor %}
+    </fieldset>
+    <fieldset>
+      <legend>Параметры</legend>
+      {% for id, label in parameters.items %}
+      <label class="choice"><input type="checkbox" name="parameter" value="{{ id }}" checked><span>{{ label }}</span></label>
+      {% endfor %}
+    </fieldset>
+  </div>
+  <div class="actions">
+    <label class="training"><input type="checkbox" name="training" value="1"> Учебный отчёт</label>
+    <div>
+      <button class="button" type="submit" {% if not available %}disabled{% endif %}>Сформировать отчёт</button>
+      <small class="quota">Доступно сегодня {{ available }} из 3 · обновление в 00:00 МСК</small>
+    </div>
+    <p class="notice" data-form-error hidden role="alert"></p>
+  </div>
+</form>
+<section class="history" aria-labelledby="history-heading">
+  <h2 id="history-heading">История отчётов</h2>
+  {% for item in history %}
+    <a class="history-row" href="{% url 'report' item.pk %}">
+      <span>{{ item.created_at|date:"d.m.Y · H:i" }} МСК {% if item.training %}<span class="tag">Учебный</span>{% endif %}</span>
+      <span>{{ item.bank_ids|length }} <span class="muted">из 4 банков</span></span>
+      <span>{{ item.get_state_display }} <span aria-hidden="true">→</span></span>
+    </a>
+  {% empty %}
+    <p class="muted">Здесь появятся сформированные отчёты.</p>
+  {% endfor %}
+</section>
+{% endblock %}
