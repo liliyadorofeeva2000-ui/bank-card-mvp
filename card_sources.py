@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import ssl
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from html import unescape
@@ -16,6 +16,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+
+from tariff_documents import alfa_card_fees, select_publication, vtb_package_issue
 
 
 logger = logging.getLogger(__name__)
@@ -74,7 +76,9 @@ TBANK_CASHBACK_HELP = ("https://www.tbank.ru/bank/help/debit-cards/tinkoff-black
 SBER_CASHBACK_RULES = "https://digital.sber.ru/common/img/spasibo/docs/loyalty/rules_011126.pdf"
 VTB_CASHBACK_PROGRAM = "https://www.vtb.ru/personal/karty/programma-loyalnosti/"
 ALFA_CASHBACK_PROGRAM = "https://alfabank.ru/lp/Loyalty/"
-DIRECT_TARIFF_BANKS = {"sber", "tbank"}
+VTB_TARIFF_INDEX = "https://www.vtb.ru/tarify/chastnim-licam/"
+ALFA_TARIFF_INDEX = "https://alfabank.ru/retail/tariffs/"
+PUBLIC_SITE_HEADERS = {"User-Agent": "Signal/1.0", "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
 TARIFF_KEYS = {"issue", "service"}
 CASHBACK_KEYS = {"cashback_categories", "cashback_amount"}
 PERCENT = r"до\s+\d{1,2}(?:[.,]\d+)?\s*%"
@@ -459,6 +463,12 @@ def plain_html(fragment):
     return clean(unescape(re.sub(r"<[^>]+>", "", without_hints)))
 
 
+def visible_html(data):
+    html = re.sub(r"<(script|style|template|noscript)\b[^>]*>.*?</\1\s*>", " ",
+                  data.decode("utf-8"), flags=re.I | re.S)
+    return clean(unescape(re.sub(r"<[^>]+>", " ", html)))
+
+
 def faq_paragraphs(data):
     script = re.search(
         rb"""<script\b[^>]*\btype\s*=\s*(["'])application/ld\+json\1[^>]*>(.*?)</script\s*>""",
@@ -611,6 +621,38 @@ def update_from_source(result, values, url):
     return result
 
 
+def complete_published_tariffs(bank_id, result, keys, now):
+    if not TARIFF_KEYS.intersection(keys):
+        return result
+    bank = BANKS[bank_id]
+    directory = VTB_TARIFF_INDEX if bank_id == "vtb" else ALFA_TARIFF_INDEX
+    _, headers, data = verified_fetch(bank, directory, headers=PUBLIC_SITE_HEADERS)
+    if headers.get("content-type", "").split(";", 1)[0].lower() != "text/html":
+        return result
+    document_bank = bank if bank_id == "vtb" else replace(bank, domains=(*bank.domains, "alfabank.servicecdn.ru"))
+    publication = select_publication(
+        data, directory, now.date(), bank_id, lambda url: allowed_url(url, document_bank),
+    )
+    if bank_id == "vtb" and "service" in keys:
+        service = re.search(
+            rf"комиссии за обслуживание дебетовой карты\s+пакет услуг [«\"]мультикарта[»\"]\s+"
+            rf"обслуживание карты\s+({PRICE})\s+независимо от суммы покупок",
+            visible_html(data), re.I,
+        )
+        if service:
+            update_from_source(result, {"service": evidence(f"{service[1]} за обслуживание карты", service[0])}, directory)
+    if publication is None or (bank_id == "vtb" and "issue" not in keys):
+        return result
+    _, _, document = verified_fetch(document_bank, publication.url, headers=PUBLIC_SITE_HEADERS)
+    if bank_id == "vtb" and document.startswith(b"PK"):
+        issue = vtb_package_issue(document, publication)
+        return update_from_source(result, {"issue": evidence(*issue)} if issue else {}, publication.url)
+    if bank_id == "alfa" and document.startswith(b"%PDF"):
+        values, source = alfa_card_fees(document, publication)
+        return update_from_source(result, {key: evidence(*fee) for key, fee in values.items() if key in keys}, source)
+    return result
+
+
 def complete_tbank_cashback(bank, result, keys):
     if not CASHBACK_KEYS.intersection(keys):
         return result
@@ -633,13 +675,19 @@ def complete_program_cashback(bank_id, result, keys, now):
             return update_from_source(result, values, source)
         return result
     source = VTB_CASHBACK_PROGRAM if bank_id == "vtb" else ALFA_CASHBACK_PROGRAM
-    _, headers, data = verified_fetch(bank, source)
+    _, headers, data = verified_fetch(bank, source, headers=PUBLIC_SITE_HEADERS)
     if headers.get("content-type", "").split(";", 1)[0].lower() != "text/html":
         return result
-    html = re.sub(r"<(script|style|template|noscript)\b[^>]*>.*?</\1\s*>", " ", data.decode("utf-8"), flags=re.I | re.S)
-    text = clean(unescape(re.sub(r"<[^>]+>", " ", html)))
-    values = {key: value for key, value in program_cashback_values(bank_id, text).items() if key in keys}
-    return update_from_source(result, values, source)
+    values = {key: value for key, value in program_cashback_values(bank_id, visible_html(data)).items() if key in keys}
+    update_from_source(result, values, source)
+    if bank_id == "vtb" and "cashback_amount" in keys and result["cells"]["cashback_amount"]["status"] != "confirmed":
+        _, headers, landing = verified_fetch(bank, bank.url, headers=PUBLIC_SITE_HEADERS)
+        if headers.get("content-type", "").split(";", 1)[0].lower() == "text/html":
+            page = Snapshot(bank.url, visible_html(landing))
+            confirmed = extract_landing_cashback(page)
+            if confirmed:
+                update_from_source(result, confirmed, bank.url)
+    return result
 
 
 async def read_pdf(context, bank, url, verified):
@@ -764,13 +812,20 @@ async def collect_direct_sources(bank_id, keys, now):
             result = await asyncio.to_thread(complete_sber_tariffs, bank, result, keys, now)
         elif bank_id == "tbank":
             result = await asyncio.to_thread(complete_tbank_tariffs, bank, result, keys)
+        else:
+            result = await asyncio.to_thread(complete_published_tariffs, bank_id, result, keys, now)
+    except HTTPError as exc:
+        logger.warning("Источник тарифов %s вернул HTTP %s", bank.name, exc.code)
+    except Exception:
+        logger.exception("Не удалось прочитать тарифы %s", bank.name)
+
+    try:
         return await asyncio.to_thread(complete_program_cashback, bank_id, result, keys, now)
     except HTTPError as exc:
-        logger.warning("Дополнительный источник %s вернул HTTP %s", bank.name, exc.code)
-        return result
+        logger.warning("Источник кешбэка %s вернул HTTP %s", bank.name, exc.code)
     except Exception:
-        logger.exception("Не удалось прочитать дополнительный источник %s", bank.name)
-        return result
+        logger.exception("Не удалось прочитать условия кешбэка %s", bank.name)
+    return result
 
 
 def merge_cashback_amount(outcome, direct):
@@ -791,9 +846,7 @@ def merge_cashback_amount(outcome, direct):
 
 
 async def collect_live(bank_ids, keys, now):
-    direct_banks = [bank_id for bank_id in bank_ids
-                    if CASHBACK_KEYS.intersection(keys)
-                    or (bank_id in DIRECT_TARIFF_BANKS and TARIFF_KEYS.intersection(keys))]
+    direct_banks = bank_ids if (TARIFF_KEYS | CASHBACK_KEYS).intersection(keys) else ()
     direct_results = dict(zip(direct_banks, await asyncio.gather(*(
         collect_direct_sources(bank_id, keys, now) for bank_id in direct_banks
     ))))

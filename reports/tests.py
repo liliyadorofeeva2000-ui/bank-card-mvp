@@ -1,6 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -12,14 +12,43 @@ from django.urls import reverse
 from django.utils import timezone
 
 from card_sources import (BANKS, TBANK_TARIFF_HELP, Snapshot, collect, complete_tbank_tariffs,
-                          document_links, evidence, extract, missing_result, program_cashback_values,
+                          allowed_url, document_links, evidence, extract, missing_result, program_cashback_values,
                           tbank_cashback_values)
+from tariff_documents import select_publication
 from .models import Report, ReportEvent
 from .services import available, claim, finish, process, reserve
 from .views import metrics_for
 
 
 class ExtractionTests(TestCase):
+    def test_select_latest_effective_package_instead_of_future_or_other_tariffs(self):
+        directory = "https://www.vtb.ru/tarify/chastnim-licam/"
+        html = """
+          <a href="/files/t_pbu.xlsx">По пакетам банковских услуг</a>
+          <a href="/files/t_pbu_01_12_2026.xlsx">По пакетам банковских услуг. Действует с 01.12.2026</a>
+          <a href="/files/t_pbu_05_12_2026.xlsx"><strong>По пакетам банковских услуг</strong> <span>Действует с 05.12.2026</span></a>
+          <a href="/files/t_pbu_07_12_2026.xlsx">По пакетам банковских услуг. Действует с 07.12.2026</a>
+          <a href="/files/t_karty_06_12_2026.xlsx">По банковским картам. Действует с 06.12.2026</a>
+          <a href="/archive/t_pbu_06_12_2026.xlsx">По пакетам банковских услуг. Действует с 06.12.2026</a>
+          <a href="https://example.org/t_pbu_06_12_2026.xlsx">По пакетам банковских услуг. Действует с 06.12.2026</a>
+        """
+        publication = select_publication(html.encode(), directory, date(2026, 12, 6), "vtb",
+                                         lambda url: allowed_url(url, BANKS["vtb"]))
+        self.assertEqual(publication.url, "https://www.vtb.ru/files/t_pbu_05_12_2026.xlsx")
+        self.assertEqual(publication.effective, date(2026, 12, 5))
+
+    def test_alfa_tariff_directory_uses_the_dated_universal_card_edition(self):
+        directory = "https://alfabank.ru/retail/tariffs/"
+        html = """
+          <a href="/all_tariffs_u_04122026.pdf">Тарифы в рамках Универсальной линейки карт (редакция от 4 декабря 2026 года)</a>
+          <a href="/all_tariffs_u_07122026.pdf">Тарифы в рамках Универсальной линейки карт (редакция от 7 декабря 2026 года)</a>
+          <a href="/all_tariffs_premium_05122026.pdf">Тарифы Alfa Only (редакция от 5 декабря 2026 года)</a>
+        """
+        publication = select_publication(html.encode(), directory, date(2026, 12, 6), "alfa",
+                                         lambda url: allowed_url(url, BANKS["alfa"]))
+        self.assertEqual(publication.url, "https://alfabank.ru/all_tariffs_u_04122026.pdf")
+        self.assertEqual(publication.effective, date(2026, 12, 4))
+
     def test_scoped_rules_use_explicit_values(self):
         snapshot = Snapshot(
             BANKS["tbank"].url,
