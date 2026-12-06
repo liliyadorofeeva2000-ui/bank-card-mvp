@@ -4,11 +4,28 @@
 <section class="auth card">
   <h1>{% if register %}Создать учётную запись{% else %}Вход{% endif %}</h1>
   {% if not register %}<p class="muted">Сервис для мониторинга условий банковских продуктов, сравнения предложений и подготовки конкурентных отчётов.</p>{% endif %}
-  <form method="post" class="auth-form">
+  <form method="post" action="{% if register %}{% url 'register' %}{% else %}{% url 'login' %}{% endif %}" class="auth-form"{% if register %} novalidate{% endif %}>
     {% csrf_token %}
+    {% if register %}<p class="form-required">Все поля обязательны.</p>{% endif %}
     {{ form.non_field_errors }}
     {% for field in form %}
-      <div class="field">{{ field.label_tag }}{{ field }}{{ field.errors }}</div>
+      <div class="field">
+        <label for="{{ field.id_for_label }}">{{ field.label }}{% if register %} <span class="required-mark" aria-hidden="true">*</span>{% endif %}</label>
+        {% if field.name == "password" %}
+          <div class="password-input">
+            {{ field }}
+            <button type="button" class="password-toggle" data-password-toggle aria-controls="{{ field.id_for_label }}" aria-label="Показать пароль" aria-pressed="false" hidden>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.7-6 10-6 10 6 10 6-3.7 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/><path class="password-slash" d="m4 4 16 16"/>
+              </svg>
+            </button>
+          </div>
+        {% else %}
+          {{ field }}
+        {% endif %}
+        {% if field.help_text %}<small class="field-help" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</small>{% endif %}
+        {{ field.errors }}
+      </div>
     {% endfor %}
     <button class="button">{% if register %}Зарегистрироваться{% else %}Войти{% endif %}</button>
   </form>

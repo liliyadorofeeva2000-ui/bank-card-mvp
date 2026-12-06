@@ -1,15 +1,54 @@
 {% extends "reports/base.html" %}
 {% block title %}История отчётов · Сигнал{% endblock %}
 {% block content %}
-<div class="heading"><h1>История отчётов</h1></div>
-{% for entry in entries %}
-  <a class="history-row report-entry" href="{% url 'report' entry.job.pk %}">
-    <strong>{{ entry.job.created_at|date:"d.m.Y · H:i" }} МСК</strong>
-    <span class="entry-status">{{ entry.job.get_state_display }} <span aria-hidden="true">→</span></span>
-    <span class="entry-selection"><strong>Банки</strong> · {{ entry.bank_names|join:", " }}</span>
-    <span class="entry-selection"><strong>Параметры</strong> · {{ entry.parameter_names|join:", " }}</span>
-  </a>
-{% empty %}
-  <p class="muted">Здесь появятся сформированные отчёты.</p>
-{% endfor %}
+<div class="heading">
+  <h1>История отчётов</h1>
+  <p>Ваши сравнительные отчёты по банковским картам.</p>
+</div>
+<form class="history-filters" action="{% url 'history' %}" method="get" aria-label="Фильтры отчётов">
+  {% for field in filters %}
+    <div><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}</div>
+  {% endfor %}
+  <button type="submit" class="outline-button">Применить фильтры</button>
+  {% if filtered %}<a href="{% url 'history' %}">Сбросить</a>{% endif %}
+</form>
+<div class="report-list">
+  {% for entry in entries %}
+    <article class="card report-entry">
+      <span class="report-icon" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h7l5 5v13H6zM13 3v6h5M9 13h6m-6 4h6"/></svg>
+      </span>
+      <div class="entry-heading">
+        <h2>{{ entry.title }}</h2>
+        <time datetime="{{ entry.job.created_at|date:'c' }}">{{ entry.job.created_at|date:"d.m.Y · H:i" }} МСК</time>
+      </div>
+      <div class="entry-tags">
+        {% with banks_count=entry.bank_names|length params_count=entry.parameter_names|length %}
+        <span>{{ banks_count }} {% if banks_count == 1 %}банк{% else %}банка{% endif %}</span>
+        <span>{{ params_count }} {% if params_count == 1 %}параметр{% else %}параметра{% endif %}</span>
+        {% endwith %}
+        <span class="entry-status data-{{ entry.tone }}">{{ entry.status }}</span>
+      </div>
+      <div class="entry-selection">
+        <p><strong>Банки</strong> · {{ entry.bank_names|join:", " }}</p>
+        <p><strong>Параметры</strong> · {{ entry.parameter_names|join:", " }}</p>
+      </div>
+      <a class="outline-button entry-open" href="{% url 'report' entry.job.pk %}" aria-label="Открыть отчёт от {{ entry.job.created_at|date:'d.m.Y в H:i' }} МСК">Открыть</a>
+    </article>
+  {% empty %}
+    <p class="muted">{% if filtered %}По выбранным фильтрам отчётов нет.{% else %}Здесь появятся сформированные отчёты.{% endif %}</p>
+  {% endfor %}
+</div>
+{% if entries %}
+<div class="history-pagination">
+  <p>Показано {{ page.start_index }}–{{ page.end_index }} из {{ page.paginator.count }}</p>
+  {% if page.has_other_pages %}
+  <nav aria-label="Страницы истории">
+    {% if page.has_previous %}<a class="outline-button" href="{% querystring page=page.previous_page_number %}" aria-label="Предыдущая страница">←</a>{% endif %}
+    <span aria-current="page">{{ page.number }} из {{ page.paginator.num_pages }}</span>
+    {% if page.has_next %}<a class="outline-button" href="{% querystring page=page.next_page_number %}" aria-label="Следующая страница">→</a>{% endif %}
+  </nav>
+  {% endif %}
+</div>
+{% endif %}
 {% endblock %}

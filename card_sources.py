@@ -17,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
+import banki_catalog
 from tariff_documents import alfa_card_fees, select_publication, vtb_package_issue
 
 
@@ -60,6 +61,7 @@ BANKS = {
                   ("tbank.ru", "tinkoff.ru"), r"\bblack\b"),
 }
 ACTIVE_BANKS = {bank_id: BANKS[bank_id] for bank_id in ("vtb", "sber", "tbank")}
+BANKI_RU = Bank("Банки.ру", "", banki_catalog.CATALOG, ("www.banki.ru",), "")
 
 MISSING = {"status": "unconfirmed", "value": "Не удалось подтвердить", "evidence": ""}
 UNAVAILABLE = {"status": "unavailable", "value": "Источник недоступен", "evidence": ""}
@@ -932,6 +934,58 @@ def merge_cashback_amount(outcome, direct):
     }
 
 
+def fetch_banki_card(bank_id, today):
+    card_id, slug, *_ = banki_catalog.PRODUCTS[bank_id]
+    url = banki_catalog.catalog_card_url(card_id)
+    try:
+        _, _, data = verified_fetch(BANKI_RU, url, headers=PUBLIC_SITE_HEADERS)
+    except HTTPError as exc:
+        if exc.code not in {404, 410}:
+            raise
+    else:
+        if card := banki_catalog.read_catalog_card(data, url, bank_id, today):
+            return url, card
+    _, _, listing = verified_fetch(BANKI_RU, f"{banki_catalog.CATALOG}{slug}/", headers=PUBLIC_SITE_HEADERS)
+    if (candidate := banki_catalog.find_catalog_card(listing, bank_id)) and candidate != url:
+        _, _, data = verified_fetch(BANKI_RU, candidate, headers=PUBLIC_SITE_HEADERS)
+        if card := banki_catalog.read_catalog_card(data, candidate, bank_id, today):
+            return candidate, card
+    return None
+
+
+def fill_from_banki(bank_id, outcome, today):
+    pending = {
+        key for key, cell in outcome["cells"].items()
+        if cell["status"] == "unavailable" or (cell["status"] == "unconfirmed" and outcome["issue"])
+    }
+    if not pending.intersection(TARIFF_KEYS | CASHBACK_KEYS) or bank_id not in banki_catalog.PRODUCTS:
+        return
+    try:
+        fetched = fetch_banki_card(bank_id, today)
+        if not fetched:
+            return
+        url, (card, updated) = fetched
+        terms = banki_catalog.product_terms(card, bank_id)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        logger.warning("Карточка Банки.ру для %s недоступна: %s", BANKS[bank_id].name, exc)
+        return
+
+    for key in pending.intersection(terms):
+        term = terms[key]
+        previous = outcome["cells"][key]
+        if key == "cashback_amount":
+            rate = previous.get("rate") or term["rate"]
+            limit = previous.get("limit") or term["limit"]
+            if (rate, limit) == (previous.get("rate", ""), previous.get("limit", "")):
+                continue
+            fragment = clean(f'{previous.get("evidence", "")} Банки.ру · {term["evidence"]}')
+            cell = {**cashback_size(rate, limit, fragment), "source": previous.get("source") or url}
+        else:
+            cell = {**evidence(term["value"], term["evidence"]), "source": url}
+        outcome["cells"][key] = {**cell, "catalog_bank": bank_id}
+        outcome["fallback"] = {"url": url, "updated": updated, "product": card["cardName"]}
+
+
 async def collect_live(bank_ids, keys, now):
     direct_banks = bank_ids if (TARIFF_KEYS | CASHBACK_KEYS).intersection(keys) else ()
     direct_results = dict(zip(direct_banks, await asyncio.gather(*(
@@ -991,6 +1045,10 @@ async def collect_live(bank_ids, keys, now):
             if issue and any(outcome["cells"][key]["status"] == "unavailable" for key in remaining[bank_id]):
                 outcome["issue"] = issue
         direct_results[bank_id] = outcome
+    await asyncio.gather(*(
+        asyncio.to_thread(fill_from_banki, bank_id, direct_results[bank_id], now.date())
+        for bank_id in pending
+    ))
     return {bank_id: direct_results[bank_id] for bank_id in bank_ids}
 
 

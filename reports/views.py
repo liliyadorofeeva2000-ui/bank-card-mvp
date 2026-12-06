@@ -1,9 +1,13 @@
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 from django.contrib import messages
 from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.decorators import login_required
+from django.core.paginator import Paginator
 from django.db import IntegrityError
+from django.db.models import BooleanField
+from django.db.models.expressions import RawSQL
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -11,11 +15,12 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 
 from card_sources import ACTIVE_BANKS, BANKS, PARAMETERS, REPORT_PARAMETER_LABELS
-from .forms import PhoneForm, RegistrationForm
+from .forms import HistoryFilter, PhoneForm, RegistrationForm
 from .models import Report, ReportEvent
 from .services import DAILY_LIMIT, available, reserve
 
 
+@never_cache
 def register(request):
     if request.user.is_authenticated:
         return redirect("home")
@@ -34,6 +39,7 @@ def register(request):
     return render(request, "reports/auth.html", {"form": form, "register": True})
 
 
+@never_cache
 def sign_in(request):
     if request.user.is_authenticated:
         return redirect("home")
@@ -72,12 +78,63 @@ def report_selection(job):
     }
 
 
+def history_entry(job):
+    parameters = set(job.parameters)
+    if parameters and parameters <= {"cashback_categories", "cashback_amount"}:
+        title = "Карты с кешбэком"
+    elif "service" in parameters and parameters <= {"issue", "service"}:
+        title = "Сравнение тарифов обслуживания"
+    else:
+        title = "Сравнение дебетовых карт"
+
+    unavailable = sum(
+        any(cell["status"] == "unavailable" for cell in bank["cells"].values())
+        for bank in job.result.values()
+    )
+    fallback = any(bank.get("fallback") for bank in job.result.values())
+    access_problem = any(bank.get("issue") for bank in job.result.values())
+    incomplete = any(
+        any(cell["status"] != "confirmed" for cell in bank["cells"].values())
+        for bank in job.result.values()
+    )
+    status, tone = job.get_state_display(), "neutral"
+    if job.state in {Report.State.SAVED, Report.State.FAILED} and unavailable:
+        status, tone = f"Данные недоступны · {unavailable} из {len(job.bank_ids)}", "warning"
+    elif job.state == Report.State.SAVED and fallback:
+        status, tone = "Есть данные с Банки.ру", "warning"
+    elif job.state == Report.State.SAVED and (incomplete or access_problem):
+        status, tone = "Проверка с оговорками", "warning"
+    elif job.state == Report.State.SAVED and job.result:
+        status, tone = "Все данные подтверждены", "success"
+    elif job.state == Report.State.FAILED:
+        tone = "warning"
+    return {"job": job, "title": title, "status": status, "tone": tone, **report_selection(job)}
+
+
 @never_cache
 @login_required
 def history(request):
-    reports = Report.objects.filter(owner=request.user, training=False).order_by("-created_at")[:20]
+    reports = Report.objects.filter(owner=request.user, training=False).order_by("-created_at", "-pk")
+    filters = HistoryFilter(request.GET)
+    filters.is_valid()
+    period = filters.cleaned_data.get("period")
+    bank = filters.cleaned_data.get("bank")
+    parameter = filters.cleaned_data.get("parameter")
+    if period:
+        reports = reports.filter(day__gte=timezone.localdate() - timedelta(days=int(period) - 1))
+    if bank:
+        reports = reports.filter(RawSQL(
+            "EXISTS (SELECT 1 FROM json_each(bank_ids) WHERE value = %s)", (bank,), output_field=BooleanField(),
+        ))
+    if parameter:
+        reports = reports.filter(RawSQL(
+            "EXISTS (SELECT 1 FROM json_each(parameters) WHERE value = %s)",
+            (parameter,), output_field=BooleanField(),
+        ))
+    page = Paginator(reports, 8).get_page(request.GET.get("page"))
     return render(request, "reports/history.html", {
-        "entries": [{"job": job, **report_selection(job)} for job in reports],
+        "entries": [history_entry(job) for job in page],
+        "filters": filters, "page": page, "filtered": any((period, bank, parameter)),
     })
 
 
@@ -115,9 +172,10 @@ def start_report(request):
 def report(request, pk):
     job = get_object_or_404(Report, pk=pk, owner=request.user, training=False)
     columns = [
-        {"name": BANKS[bank].name, "product": BANKS[bank].product,
+        {"id": bank, "name": BANKS[bank].name, "product": BANKS[bank].product,
          "issue": job.result.get(bank, {}).get("issue", ""),
-         "sources": job.result.get(bank, {}).get("sources", [])}
+         "sources": job.result.get(bank, {}).get("sources", []),
+         "fallback": job.result.get(bank, {}).get("fallback")}
         for bank in job.bank_ids
     ]
     rows = [

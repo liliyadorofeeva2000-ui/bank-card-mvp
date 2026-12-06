@@ -14,6 +14,17 @@ if (form) {
     });
 }
 
+for (const toggle of document.querySelectorAll("[data-password-toggle]")) {
+    const input = document.getElementById(toggle.getAttribute("aria-controls"));
+    toggle.hidden = false;
+    toggle.addEventListener("click", () => {
+        const showPassword = input.type === "password";
+        input.type = showPassword ? "text" : "password";
+        toggle.setAttribute("aria-pressed", String(showPassword));
+        toggle.setAttribute("aria-label", showPassword ? "Скрыть пароль" : "Показать пароль");
+    });
+}
+
 const progress = document.querySelector("[data-progress]");
 if (progress) {
     async function poll() {

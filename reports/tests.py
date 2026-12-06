@@ -1,6 +1,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from html import escape
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 from uuid import uuid4
@@ -12,9 +13,10 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from banki_catalog import catalog_card_url, read_catalog_card
 from card_sources import (BANKS, TBANK_TARIFF_HELP, VTB_CASHBACK_RULES, Snapshot, collect,
                           complete_program_cashback, complete_published_tariffs, complete_tbank_tariffs,
-                          allowed_url, document_links, evidence, extract, missing_result, program_cashback_values,
+                          allowed_url, document_links, evidence, extract, fill_from_banki, missing_result, program_cashback_values,
                           tbank_cashback_values)
 from tariff_documents import select_publication
 from .models import Report, ReportEvent
@@ -81,6 +83,36 @@ class ExtractionTests(TestCase):
         self.assertEqual(amount["status"], "unconfirmed")
         self.assertEqual(amount["limit"], "до 3 000 ₽ за отчётный период")
         self.assertEqual(amount["source"], VTB_CASHBACK_RULES + "#page=25")
+
+    def test_banki_uses_the_dated_matching_card_and_keeps_official_fees(self):
+        card = {
+            "id": 6930, "bankName": "ВТБ", "isActive": True,
+            "cardName": "Дебетовая карта «Космическая карта для жизни» в ВТБ",
+            "updatedAt": "04.12.2026 10:12",
+            "tabsContent": [{"code": "tariffs", "items": [{
+                "label": "Общие условия", "items": [
+                    {"label": "Выпуск карты", "value": "бесплатно"},
+                    {"label": "Обслуживание карты", "value": "бесплатно"},
+                ],
+            }]}],
+        }
+        data = escape(json.dumps({"productType": "debitcards", "data": card}, ensure_ascii=False))
+        html = f'<div data-module-options="{data}"></div>'.encode()
+        url = catalog_card_url(6930)
+        today = date(2026, 12, 6)
+        self.assertIsNone(read_catalog_card(html, catalog_card_url(8285), "sber", today))
+        self.assertIsNone(read_catalog_card(html, url, "vtb", date(2026, 12, 3)))
+        outcome = missing_result(BANKS["vtb"], ["issue", "service"])
+        outcome["cells"]["service"] = evidence("99 ₽", "Тариф банка")
+        with patch("card_sources.verified_fetch", return_value=(200, {}, html)) as fetch:
+            fill_from_banki("vtb", outcome, today)
+        fetch.assert_called_once()
+        self.assertEqual(outcome["cells"]["issue"]["catalog_bank"], "vtb")
+        self.assertEqual(outcome["fallback"]["updated"], "04.12.2026 10:12")
+        self.assertEqual(outcome["cells"]["service"]["value"], "99 ₽")
+        with patch("card_sources.verified_fetch") as fetch:
+            fill_from_banki("vtb", outcome, today)
+        fetch.assert_not_called()
 
     def test_alfa_tariff_directory_uses_the_dated_universal_card_edition(self):
         directory = "https://alfabank.ru/retail/tariffs/"
@@ -228,6 +260,24 @@ class UserFlowTests(TestCase):
         self.assertContains(self.client.post(reverse("register"), user), "уже зарегистрирован")
         self.assertRedirects(self.client.post(reverse("login"), user), reverse("home"))
 
+    def test_unknown_login_does_not_reserve_the_number(self):
+        self.client.post(reverse("logout"))
+        user = {"name": "Проверка", "phone": "8 (900) 000-00-14", "password": "Card-test-password!9"}
+        account = get_user_model().objects.filter(username="+79000000014")
+        for _ in range(2):
+            rejected = self.client.post(reverse("login"), user)
+            self.assertContains(rejected, "Проверьте номер телефона и пароль")
+            self.assertFalse(account.exists())
+        self.assertRedirects(self.client.post(reverse("register"), user), reverse("home"))
+        self.assertEqual(account.count(), 1)
+
+    def test_registration_reports_every_missing_field(self):
+        self.client.post(reverse("logout"))
+        invalid = self.client.post(reverse("register"), {})
+        self.assertContains(invalid, 'aria-invalid="true"', count=3)
+        for message in ("Укажите имя.", "Укажите телефон.", "Введите пароль.", "Минимум 8 символов"):
+            self.assertContains(invalid, message)
+
     def test_quota_idempotency_history_and_ownership(self):
         key, response = self.submit()
         self.assertRedirects(response, reverse("report", args=[key]))
@@ -324,6 +374,53 @@ class UserFlowTests(TestCase):
         history = self.client.get(reverse("history"))
         self.assertContains(history, "Альфа-Банк")
         self.assertContains(history, "Акции, Количество дизайнов")
+
+    def test_history_filters_and_paginates_without_leaking_other_accounts(self):
+        today = timezone.localdate()
+        matching = [
+            Report.objects.create(
+                pk=uuid4(), owner=self.alice, day=today, bank_ids=["sber"], parameters=["cashback_amount"],
+                state=Report.State.SAVED,
+            )
+            for _ in range(9)
+        ]
+        first_created = timezone.now() - timedelta(minutes=1)
+        for index, job in enumerate(matching):
+            Report.objects.filter(pk=job.pk).update(created_at=first_created + timedelta(seconds=index))
+        other_account = get_user_model().objects.create_user("+79000000801")
+        excluded = [
+            Report.objects.create(pk=uuid4(), owner=owner, day=day, bank_ids=banks, parameters=keys)
+            for owner, day, banks, keys in (
+                (other_account, today, ["sber"], ["cashback_amount"]),
+                (self.alice, today - timedelta(days=1), ["sber"], ["cashback_amount"]),
+                (self.alice, today, ["vtb"], ["cashback_amount"]),
+                (self.alice, today, ["sber"], ["service"]),
+            )
+        ]
+        query = {"period": "1", "bank": "sber", "parameter": "cashback_amount"}
+        first = self.client.get(reverse("history"), query)
+        self.assertContains(first, "Показано 1–8 из 9")
+        self.assertContains(first, "Карты с кешбэком")
+        self.assertContains(first, reverse("report", args=[matching[-1].pk]))
+        for job in excluded:
+            self.assertNotContains(first, reverse("report", args=[job.pk]))
+        second = self.client.get(reverse("history"), {**query, "page": 2})
+        self.assertContains(second, reverse("report", args=[matching[0].pk]))
+        self.assertContains(second, "Показано 9–9 из 9")
+
+    def test_report_shows_banki_source_date_and_browser_note(self):
+        key, _ = self.submit(bank=["vtb"])
+        Report.objects.filter(pk=key).update(state=Report.State.SAVED, result={
+            "vtb": {
+                "issue": "Истекло время ожидания ответа от сайта банка", "sources": [BANKS["vtb"].url],
+                "cells": {"issue": {**evidence("0 ₽", "Банки.ру"), "catalog_bank": "vtb"}},
+                "fallback": {"url": catalog_card_url(6930), "updated": "04.12.2026 10:12", "product": "Карта для жизни"},
+            },
+        })
+        response = self.client.get(reverse("report", args=[key]))
+        for value in ('href="#banki-vtb"', catalog_card_url(6930), "04.12.2026 10:12", "Яндекс Браузер"):
+            self.assertContains(response, value)
+        self.assertContains(self.client.get(reverse("history")), "Есть данные с Банки.ру")
 
     def test_failed_live_source_releases_slot(self):
         key, _ = self.submit(bank=["vtb"])

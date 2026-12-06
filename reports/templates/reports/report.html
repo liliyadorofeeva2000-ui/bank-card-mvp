@@ -30,6 +30,7 @@
         {% for cell in cells %}
         <td>
           <span {% if cell.status != "confirmed" %}class="muted"{% endif %}>{{ cell.value }}</span>
+          {% if cell.catalog_bank %}<sup class="source-reference"><a href="#banki-{{ cell.catalog_bank }}">Банки.ру</a></sup>{% endif %}
           {% if cell.evidence %}
           <details><summary>Фрагмент источника</summary><p>{{ cell.evidence }}</p></details>
           {% endif %}
@@ -42,12 +43,20 @@
 </div>
 <section class="history">
   <h2>Источники по банкам</h2>
+  <p class="source-note">Для открытия и проверки ссылок рекомендуем Яндекс Браузер.</p>
   <div class="sources">
   {% for col in columns %}
     <div class="card source-card">
       <strong>{{ col.name }}</strong>
       {% if col.issue %}<p class="muted">{{ col.issue }}</p>{% endif %}
       <ul>{% for url in col.sources %}<li><a href="{{ url }}" target="_blank" rel="noopener noreferrer">{% if forloop.first %}Страница карты{% else %}Тарифы и условия{% endif %}</a></li>{% endfor %}</ul>
+      {% if col.fallback %}
+      <div class="fallback-note" id="banki-{{ col.id }}" tabindex="-1">
+        <p>Официальный источник для отмеченных условий недоступен. Использована карточка <a href="{{ col.fallback.url }}" target="_blank" rel="noopener noreferrer">«Банки.ру»</a>.</p>
+        <p>{{ col.fallback.product }}</p>
+        <p><strong>Дата актуализации</strong> · {{ col.fallback.updated }}</p>
+      </div>
+      {% endif %}
     </div>
   {% endfor %}
   </div>
