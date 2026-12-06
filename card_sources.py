@@ -4,16 +4,21 @@ import argparse
 import asyncio
 import io
 import json
+import logging
 import os
 import re
 import ssl
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from html import unescape
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+
+
+logger = logging.getLogger(__name__)
 
 
 PARAMETERS = {
@@ -57,6 +62,8 @@ SERVICE = re.compile(r"^(?:(?:плата|комиссия)\s+за\s+)?обслу
 OFFER = re.compile(r"\b(?:акци[яиюей]|розыгрыш[а-я]*|промокод[а-я]*|спецпредложение|выиграйте|выигрывайте|как получить скидку)\b", re.I)
 DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
 DESIGN = re.compile(r"\b(?:дизайн(?:ов|а)?|вариант(?:ов|а)?\s+оформления)\b", re.I)
+TBANK_TARIFF_HELP = ("https://www.tbank.ru/bank/help/debit-cards/tinkoff-black/"
+                     "get-tinkoff-black/service-fee/")
 
 
 @dataclass
@@ -400,6 +407,61 @@ def complete_sber_tariffs(bank, result, keys, now):
     return result
 
 
+def tbank_tariff_values(data, keys):
+    script = re.search(
+        rb"""<script\b[^>]*\btype\s*=\s*(["'])application/ld\+json\1[^>]*>(.*?)</script\s*>""",
+        data, re.I | re.S,
+    )
+    if script is None:
+        return {}
+    document = json.loads(script[2])
+    graph = document.get("@graph", [document])
+    faq = next((node for node in graph if node.get("@type") == "FAQPage"), {})
+    paragraphs = {}
+    for question in faq.get("mainEntity", []):
+        answer = question.get("acceptedAnswer", {}).get("text", "")
+        paragraph = re.search(r"<p\b[^>]*>(.*?)</p\s*>", answer, re.I | re.S)
+        if paragraph:
+            paragraphs[clean(question["name"]).casefold()] = clean(unescape(re.sub(r"<[^>]+>", "", paragraph[1])))
+
+    service = paragraphs.get("сколько стоит обслуживание карты black?", "")
+    if not service:
+        return {}
+    values = {}
+    if "issue" in keys:
+        issue = next((answer for question, answer in paragraphs.items()
+                      if question.startswith("сколько стоит выпуск и доставка дебетовой карты")), "")
+        if re.match(r"выпустим и привез[её]м карту бесплатно\b", issue, re.I):
+            values["issue"] = evidence("0 ₽", issue)
+    if "service" in keys:
+        rate = re.match(
+            rf"обслуживание рубл[её]вого сч[её]та и всех привязанных к нему карт\s*[—–-]\s*"
+            rf"({PRICE}\s+(?:за расч[её]тный период|в месяц)(?: или бесплатно)?)\.",
+            service, re.I,
+        )
+        if rate:
+            values["service"] = evidence(rate[1], service)
+    return {key: {**value, "source": TBANK_TARIFF_HELP} for key, value in values.items()}
+
+
+def complete_tbank_tariffs(bank, result, keys):
+    missing = {key for key in ("issue", "service") if key in keys
+               and result["cells"][key]["status"] != "confirmed"}
+    if not missing:
+        return result
+    try:
+        _, headers, data = verified_fetch(bank, TBANK_TARIFF_HELP)
+        if headers.get("content-type", "").split(";", 1)[0].lower() != "text/html":
+            return result
+        values = tbank_tariff_values(data, missing)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return result
+    if values:
+        result["cells"].update(values)
+        result["sources"] = distinct([*result["sources"], TBANK_TARIFF_HELP])
+    return result
+
+
 async def read_pdf(context, bank, url, verified):
     if verified:
         _, _, data = await asyncio.to_thread(verified_fetch, bank, url)
@@ -453,7 +515,9 @@ async def collect_bank(browser, bank, keys, now):
             else:
                 await route.abort()
             return
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            if req.resource_type == "document":
+                logger.warning("Ошибка HTTPS документа %s: %s", bank.name, getattr(exc, "reason", exc))
             await route.abort()
             return
         await route.fulfill(status=status, headers=received, body=body)
@@ -466,6 +530,7 @@ async def collect_bank(browser, bank, keys, now):
             return missing_result(bank, keys, str(exc))
         except Exception as exc:
             if "ERR_CERT" not in str(exc):
+                logger.warning("Не удалось открыть посадочную страницу %s: %s", bank.name, exc)
                 return missing_result(bank, keys)
             use_verified_transport = True
             try:
@@ -532,6 +597,8 @@ async def collect_live(bank_ids, keys, now):
                         outcome = missing_result(bank, keys)
                     if bank_id == "sber":
                         return await asyncio.to_thread(complete_sber_tariffs, bank, outcome, keys, now)
+                    if bank_id == "tbank":
+                        return await asyncio.to_thread(complete_tbank_tariffs, bank, outcome, keys)
                     return outcome
 
             results = await asyncio.gather(*(visit(bank_id) for bank_id in bank_ids))

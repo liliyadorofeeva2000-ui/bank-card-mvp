@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -10,7 +11,8 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from card_sources import BANKS, Snapshot, document_links, evidence, extract, missing_result
+from card_sources import (BANKS, TBANK_TARIFF_HELP, Snapshot, complete_tbank_tariffs,
+                          document_links, evidence, extract, missing_result)
 from .models import Report, ReportEvent
 from .services import available, claim, finish, process, reserve
 from .views import metrics_for
@@ -44,6 +46,27 @@ class ExtractionTests(TestCase):
         self.assertEqual(extract(snapshot, ("designs",), timezone.now()), {})
         self.assertEqual(document_links(snapshot, bank, {"issue"}),
                          ["https://www.vtb.ru/legal/tariff.pdf"])
+
+    def test_tbank_tariff_help_confirms_only_supported_missing_values(self):
+        faq = {"@graph": [{"@type": "FAQPage", "mainEntity": [
+            {"name": "Сколько стоит выпуск и доставка дебетовой карты Т-Банка?",
+             "acceptedAnswer": {"text": "<p>Выпустим и привезем карту бесплатно.</p>"}},
+            {"name": "Сколько стоит обслуживание карты Black?",
+             "acceptedAnswer": {"text": "<p><b>Обслуживание рублевого счета и всех привязанных "
+                                        "к нему карт</b> — 99 ₽ за расчетный период или бесплатно.</p>"}},
+        ]}]}
+        document = f'<script type="application/ld+json">{json.dumps(faq)}</script>'.encode()
+        bank = BANKS["tbank"]
+        keys = ["issue", "service", "offers", "designs"]
+        unavailable = missing_result(bank, keys)
+        with patch("card_sources.verified_fetch", return_value=(200, {"content-type": "text/html"}, document)) as fetch:
+            result = complete_tbank_tariffs(bank, unavailable, keys)
+            fetch.assert_called_once_with(bank, TBANK_TARIFF_HELP)
+        self.assertEqual(result["cells"]["issue"]["value"], "0 ₽")
+        self.assertEqual(result["cells"]["service"]["value"], "99 ₽ за расчетный период или бесплатно")
+        self.assertEqual(result["cells"]["designs"]["status"], "unavailable")
+        self.assertEqual(result["cells"]["offers"]["status"], "unavailable")
+        self.assertEqual(result["sources"], [bank.url, TBANK_TARIFF_HELP])
 
 
 class UserFlowTests(TestCase):
