@@ -5,14 +5,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="same-origin">
-  <title>{% block title %}Сравнение карт{% endblock %}</title>
+  <title>{% block title %}Сигнал{% endblock %}</title>
   <link rel="stylesheet" href="{% static 'reports/site.css' %}">
   <script defer src="{% static 'reports/site.js' %}"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="{% url 'home' %}"><span class="brand-mark" aria-hidden="true">▥</span> Сравнение карт</a>
+      <a class="brand" href="{% url 'home' %}"><span class="brand-mark" aria-hidden="true">▥</span> Сигнал</a>
       {% if user.is_authenticated %}
       <nav aria-label="Основная навигация">
         <a href="{% url 'home' %}">Отчёты</a>
