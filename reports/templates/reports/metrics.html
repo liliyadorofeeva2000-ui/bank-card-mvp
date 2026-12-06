@@ -1,20 +1,15 @@
 {% extends "reports/base.html" %}
-{% block title %}Метрики · Сигнал{% endblock %}
+{% block title %}Статистика отчётов · Сигнал{% endblock %}
 {% block content %}
-<div class="heading"><h1>Метрики</h1><p>Показатели по вашим отчётам и исходные записи для сверки.</p></div>
-<nav class="tabs" aria-label="Тип отчётов">
-  <a href="{% url 'metrics' %}" {% if not training %}aria-current="page"{% endif %}>Фактические</a>
-  <a href="{% url 'metrics' %}?mode=training" {% if training %}aria-current="page"{% endif %}>Учебные</a>
-</nav>
+<div class="heading"><h1>Статистика отчётов</h1></div>
 <div class="metric-grid">
   <section class="card metric">
     <h2>Сохранённые отчёты</h2><strong>{{ count }}</strong>
-    <p>Число уникальных отчётов с событием «Отчёт сохранён».</p>
   </section>
   <section class="card metric">
     <h2>Полнота последнего отчёта</h2>
     <strong>{% if total %}{{ percent }}%{% else %}—{% endif %}</strong>
-    <p>Подтверждённые значения, делённые на все выбранные сочетания банка и параметра.</p>
+    <p>Доля значений, которые удалось подтвердить в источниках.</p>
     {% if latest %}<a href="{% url 'report' latest.pk %}">{{ confirmed }} из {{ total }} · открыть отчёт</a>{% endif %}
   </section>
 </div>

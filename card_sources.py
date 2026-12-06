@@ -540,21 +540,7 @@ async def collect_live(bank_ids, keys, now):
             await browser.close()
 
 
-def collect(bank_ids, keys, now, training=False):
-    if training:
-        return {
-            bank_id: {
-                "cells": {
-                    key: evidence(value, "Вымышленная учебная запись")
-                    for key, value in {
-                        "issue": f"{number * 100} ₽", "service": f"{number * 50} ₽ в месяц",
-                        "offers": "Учебное предложение · срок не указан", "designs": str(number + 2),
-                    }.items() if key in keys
-                },
-                "sources": [], "issue": "",
-            }
-            for number, bank_id in enumerate(bank_ids)
-        }
+def collect(bank_ids, keys, now):
     return asyncio.run(collect_live(bank_ids, keys, now))
 
 

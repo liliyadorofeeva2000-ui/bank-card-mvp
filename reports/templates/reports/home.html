@@ -1,7 +1,7 @@
 {% extends "reports/base.html" %}
 {% block title %}Отчёты · Сигнал{% endblock %}
 {% block content %}
-<div class="heading">
+<div class="heading" id="new-report">
   <h1>Сравнение дебетовых карт</h1>
   <p>Выберите банки и параметры для проверки на официальных сайтах.</p>
 </div>
@@ -25,7 +25,6 @@
     </fieldset>
   </div>
   <div class="actions">
-    <label class="training"><input type="checkbox" name="training" value="1"> Учебный отчёт</label>
     <div>
       <button class="button" type="submit" {% if not available %}disabled{% endif %}>Сформировать отчёт</button>
       <small class="quota">Доступно сегодня {{ available }} из 3 · обновление в 00:00 МСК</small>
@@ -33,11 +32,28 @@
     <p class="notice" data-form-error hidden role="alert"></p>
   </div>
 </form>
+<details class="card report-example">
+  <summary>Пример отчёта</summary>
+  <p>Условные значения показывают, как выглядит сравнение.</p>
+  <div class="table-container" tabindex="0" role="region" aria-label="Пример сравнительной таблицы">
+    <table>
+      <thead>
+        <tr><th scope="col">Параметр</th><th scope="col">Банк А</th><th scope="col">Банк Б</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">Стоимость выпуска</th><td>0 ₽</td><td>0 ₽</td></tr>
+        <tr><th scope="row">Тариф обслуживания</th><td>0 ₽ в месяц</td><td>99 ₽ в месяц</td></tr>
+        <tr><th scope="row">Акции</th><td>Не удалось подтвердить</td><td>Кешбэк новым клиентам до конца месяца</td></tr>
+        <tr><th scope="row">Количество дизайнов</th><td>3</td><td>Источник недоступен</td></tr>
+      </tbody>
+    </table>
+  </div>
+</details>
 <section class="history" aria-labelledby="history-heading">
   <h2 id="history-heading">История отчётов</h2>
   {% for item in history %}
     <a class="history-row" href="{% url 'report' item.pk %}">
-      <span>{{ item.created_at|date:"d.m.Y · H:i" }} МСК {% if item.training %}<span class="tag">Учебный</span>{% endif %}</span>
+      <span>{{ item.created_at|date:"d.m.Y · H:i" }} МСК</span>
       <span>{{ item.bank_ids|length }} <span class="muted">из 4 банков</span></span>
       <span>{{ item.get_state_display }} <span aria-hidden="true">→</span></span>
     </a>

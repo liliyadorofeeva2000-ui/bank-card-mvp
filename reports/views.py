@@ -59,7 +59,7 @@ def sign_out(request):
 def home(request):
     return render(request, "reports/home.html", {
         "banks": BANKS, "parameters": PARAMETERS, "key": uuid4(),
-        "history": Report.objects.filter(owner=request.user).order_by("-created_at")[:20],
+        "history": Report.objects.filter(owner=request.user, training=False).order_by("-created_at")[:20],
         "available": available(request.user, timezone.localdate()),
     })
 
@@ -82,7 +82,6 @@ def start_report(request):
         request.user, timezone.localdate(), key,
         [bank for bank in BANKS if bank in chosen_banks],
         [param for param in PARAMETERS if param in chosen_parameters],
-        request.POST.get("training") == "1",
     )
     if job is None:
         messages.error(request, "Можно сформировать 3 отчёта в день. Лимит обновится в 00:00 МСК.")
@@ -93,7 +92,7 @@ def start_report(request):
 @never_cache
 @login_required
 def report(request, pk):
-    job = get_object_or_404(Report, pk=pk, owner=request.user)
+    job = get_object_or_404(Report, pk=pk, owner=request.user, training=False)
     columns = [
         {"name": BANKS[bank].name, "product": BANKS[bank].product,
          "issue": job.result.get(bank, {}).get("issue", ""),
@@ -111,12 +110,12 @@ def report(request, pk):
 @never_cache
 @login_required
 def report_status(request, pk):
-    job = get_object_or_404(Report, pk=pk, owner=request.user)
+    job = get_object_or_404(Report, pk=pk, owner=request.user, training=False)
     return JsonResponse({"state": job.state, "label": job.get_state_display()})
 
 
-def metrics_for(owner, training):
-    reports = Report.objects.filter(owner=owner, training=training)
+def metrics_for(owner):
+    reports = Report.objects.filter(owner=owner, training=False)
     events = ReportEvent.objects.filter(report__in=reports, kind="report_saved")
     count = events.values("report_id").distinct().count()
     latest = reports.filter(state=Report.State.SAVED).order_by("-checked_at").first()
@@ -135,7 +134,4 @@ def metrics_for(owner, training):
 @never_cache
 @login_required
 def metrics(request):
-    training = request.GET.get("mode") == "training"
-    return render(request, "reports/metrics.html", {
-        "training": training, **metrics_for(request.user, training),
-    })
+    return render(request, "reports/metrics.html", metrics_for(request.user))

@@ -10,7 +10,7 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from card_sources import BANKS, Snapshot, document_links, extract, missing_result
+from card_sources import BANKS, Snapshot, document_links, evidence, extract, missing_result
 from .models import Report, ReportEvent
 from .services import available, claim, finish, process, reserve
 from .views import metrics_for
@@ -50,16 +50,28 @@ class UserFlowTests(TestCase):
     def setUp(self):
         self.alice = get_user_model().objects.create_user("+79000000011", password="Local-Test-1!")
         self.client.force_login(self.alice)
-        self.form = {"bank": ["vtb", "sber"], "parameter": ["issue"], "training": "1"}
+        self.form = {"bank": ["vtb", "sber"], "parameter": ["issue"]}
 
     def submit(self, key=None, **changes):
         key = key or uuid4()
         response = self.client.post(reverse("start_report"), {**self.form, "key": key, **changes})
         return key, response
 
+    def process_success(self):
+        result = {
+            bank_id: {
+                "cells": {"issue": evidence("0 ₽", "Тестовый ответ банка")},
+                "sources": [BANKS[bank_id].url],
+                "issue": "",
+            }
+            for bank_id in self.form["bank"]
+        }
+        with patch("reports.services.collect", return_value=result):
+            process(claim())
+
     def test_register_log_out_and_in(self):
         self.client.post(reverse("logout"))
-        user = {"name": "Учебный пользователь", "phone": "8 (900) 000-00-12",
+        user = {"name": "Тестовый пользователь", "phone": "8 (900) 000-00-12",
                 "password": "Card-demo-password!"}
         self.assertRedirects(self.client.post(reverse("register"), user), reverse("home"))
         account = get_user_model().objects.get(username="+79000000012")
@@ -74,7 +86,7 @@ class UserFlowTests(TestCase):
         key, response = self.submit()
         self.assertRedirects(response, reverse("report", args=[key]))
         self.assertRedirects(self.submit(key)[1], reverse("report", args=[key]))
-        process(claim())
+        self.process_success()
         self.assertContains(self.client.get(reverse("report", args=[key])), "Отчёт сохранён")
         self.submit()
         self.submit()
@@ -94,16 +106,36 @@ class UserFlowTests(TestCase):
         self.assertRedirects(self.submit(bank=[])[1], reverse("home"))
         self.assertRedirects(self.submit(parameter=["impossible"])[1], reverse("home"))
         self.assertEqual(Report.objects.count(), 0)
-        self.submit()
-        process(claim())
-        m = metrics_for(self.alice, training=True)
+        key, _ = self.submit(training="1")
+        self.assertFalse(Report.objects.get(pk=key).training)
+        self.process_success()
+        m = metrics_for(self.alice)
         self.assertEqual((m["count"], m["confirmed"], m["total"]), (1, 2, 2))
-        self.assertEqual(metrics_for(self.alice, training=False)["count"], 0)
-        self.assertContains(self.client.get(reverse("metrics") + "?mode=training"), "2 из 2")
+        self.assertContains(self.client.get(reverse("metrics")), "2 из 2")
         self.assertEqual(ReportEvent.objects.filter(kind="report_saved").count(), 1)
 
+    def test_example_stays_out_of_reports_and_quota(self):
+        old_report = Report.objects.create(
+            pk=uuid4(), owner=self.alice, day=timezone.localdate(),
+            bank_ids=["vtb"], parameters=["issue"], training=True, state=Report.State.SAVED,
+        )
+        ReportEvent.objects.create(report=old_report, kind="report_saved")
+        Report.objects.create(
+            pk=uuid4(), owner=self.alice, day=timezone.localdate(),
+            bank_ids=["vtb"], parameters=["issue"], training=True,
+        )
+        home = self.client.get(reverse("home"))
+        self.assertContains(home, "Пример отчёта")
+        self.assertNotContains(home, 'name="training"')
+        self.assertNotContains(home, reverse("report", args=[old_report.pk]))
+        for route in ("report", "report_status"):
+            self.assertEqual(self.client.get(reverse(route, args=[old_report.pk])).status_code, 404)
+        self.assertEqual(metrics_for(self.alice)["count"], 0)
+        self.assertEqual(available(self.alice, timezone.localdate()), 3)
+        self.assertIsNone(claim())
+
     def test_failed_live_source_releases_slot(self):
-        key, _ = self.submit(bank=["vtb"], training="0")
+        key, _ = self.submit(bank=["vtb"])
         with patch("reports.services.collect", return_value={"vtb": missing_result(BANKS["vtb"], ["issue"])}):
             process(claim())
         self.assertEqual(Report.objects.get(pk=key).state, Report.State.FAILED)
@@ -135,7 +167,7 @@ class ConcurrencyTests(TransactionTestCase):
         def reserve_slot(_index):
             close_old_connections()
             try:
-                return reserve(owner, day, uuid4(), ["alfa"], ["service"], False) is not None
+                return reserve(owner, day, uuid4(), ["alfa"], ["service"]) is not None
             finally:
                 close_old_connections()
 

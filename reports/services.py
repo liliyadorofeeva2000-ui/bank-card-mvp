@@ -14,21 +14,21 @@ logger = logging.getLogger(__name__)
 
 
 def available(owner, day):
-    used = Report.objects.filter(owner=owner, day=day, state__in=TAKES_SLOT).count()
+    used = Report.objects.filter(owner=owner, day=day, state__in=TAKES_SLOT, training=False).count()
     return max(0, DAILY_LIMIT - used)
 
 
 @transaction.atomic
-def reserve(owner, day, key, bank_ids, parameters, training):
+def reserve(owner, day, key, bank_ids, parameters):
     # SQLite's IMMEDIATE transaction serializes the quota check and insertion.
     existing = Report.objects.filter(pk=key).first()
     if existing is not None:
-        return existing if existing.owner_id == owner.pk else None
+        return existing if existing.owner_id == owner.pk and not existing.training else None
     if available(owner, day) == 0:
         return None
     report = Report.objects.create(
         pk=key, owner=owner, day=day, bank_ids=bank_ids,
-        parameters=parameters, training=training,
+        parameters=parameters,
     )
     ReportEvent.objects.create(report=report, kind="report_requested")
     return report
@@ -37,10 +37,10 @@ def reserve(owner, day, key, bank_ids, parameters, training):
 @transaction.atomic
 def claim():
     stale = timezone.now() - timedelta(minutes=5)
-    Report.objects.filter(state=Report.State.RUNNING, updated_at__lt=stale).update(
+    Report.objects.filter(state=Report.State.RUNNING, updated_at__lt=stale, training=False).update(
         state=Report.State.FAILED, error="Проверка прервалась. Можно запустить новый отчёт.",
     )
-    job = Report.objects.filter(state=Report.State.QUEUED).order_by("created_at").first()
+    job = Report.objects.filter(state=Report.State.QUEUED, training=False).order_by("created_at").first()
     if job:
         job.state = Report.State.RUNNING
         job.save(update_fields=["state", "updated_at"])
@@ -63,7 +63,7 @@ def finish(job, result, error="", checked_at=None):
 def process(job):
     checked_at = timezone.now()
     try:
-        result = collect(job.bank_ids, job.parameters, timezone.localtime(checked_at), job.training)
+        result = collect(job.bank_ids, job.parameters, timezone.localtime(checked_at))
         error = ""
         if all(all(cell["status"] == "unavailable" for cell in x["cells"].values())
                for x in result.values()):

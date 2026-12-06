@@ -1,12 +1,11 @@
 {% extends "reports/base.html" %}
 {% block title %}Отчёт · Сигнал{% endblock %}
 {% block content %}
-<a class="back" href="{% url 'home' %}">← К отчётам</a>
+<a class="back" href="{% url 'home' %}#history-heading">← История отчётов</a>
 <div class="heading">
   <h1>Сравнительный отчёт</h1>
   {% if job.checked_at %}<p>Проверено {{ job.checked_at|date:"d.m.Y в H:i" }} МСК</p>{% endif %}
 </div>
-{% if job.training %}<p class="notice">Учебный отчёт. В таблице вымышленные значения.</p>{% endif %}
 {% if job.state == "queued" or job.state == "running" %}
 <section class="card progress" data-progress="{% url 'report_status' job.pk %}">
   <h2 data-progress-label aria-live="polite">{{ job.get_state_display }}</h2>
@@ -27,7 +26,7 @@
         {% for cell in cells %}
         <td>
           <span {% if cell.status != "confirmed" %}class="muted"{% endif %}>{{ cell.value }}</span>
-          {% if cell.evidence and not job.training %}
+          {% if cell.evidence %}
           <details><summary>Фрагмент источника</summary><p>{{ cell.evidence }}</p></details>
           {% endif %}
         </td>
@@ -37,7 +36,6 @@
     </tbody>
   </table>
 </div>
-{% if not job.training %}
 <section class="history">
   <h2>Источники по банкам</h2>
   <div class="sources">
@@ -50,6 +48,5 @@
   {% endfor %}
   </div>
 </section>
-{% endif %}
 {% endif %}
 {% endblock %}

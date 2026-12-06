@@ -17,7 +17,7 @@ class Report(models.Model):
     checked_at = models.DateTimeField(null=True)
     bank_ids = models.JSONField()
     parameters = models.JSONField()
-    training = models.BooleanField(default=False)
+    training = models.BooleanField(default=False)  # Identifies legacy records with sample data.
     state = models.CharField(max_length=8, choices=State, default=State.QUEUED)
     result = models.JSONField(default=dict)
     error = models.CharField(max_length=240, blank=True)
