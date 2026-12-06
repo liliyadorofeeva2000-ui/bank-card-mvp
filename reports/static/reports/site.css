@@ -13,7 +13,7 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; background: var(--background); color: var(--ink); }
+body { display: flex; flex-direction: column; min-height: 100vh; margin: 0; background: var(--background); color: var(--ink); }
 a { color: var(--accent-dark); text-underline-offset: .18em; }
 a:hover { color: var(--accent); }
 button, input { font: inherit; }
@@ -27,12 +27,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, [tabindex]:focus-vis
 nav { display: flex; gap: 20px; align-items: center; }
 .topbar nav { flex-wrap: wrap; row-gap: 8px; }
 nav a, .text-button { color: var(--muted); font-weight: 600; text-decoration: none; }
+nav a[aria-current="page"] { color: var(--accent-dark); text-decoration: underline; }
 .text-button { color: var(--accent-dark); border: 0; background: none; cursor: pointer; padding: 0; }
-.container { max-width: 1160px; margin: auto; padding: 42px 28px 64px; }
+.container { flex: 1; width: 100%; max-width: 1160px; margin: 0 auto; padding: 42px 28px 64px; }
+.site-footer { border-top: 1px solid var(--line); background: var(--paper); color: var(--muted); font-size: 14px; line-height: 1.5; }
+.site-footer p { max-width: 1160px; margin: 0 auto; padding: 18px 28px; }
 .heading { margin-bottom: 25px; }
 h1 { margin: 0; font-size: clamp(29px, 5vw, 46px); line-height: 1.12; letter-spacing: -.035em; }
 h2 { font-size: 22px; letter-spacing: -.02em; margin: 0 0 15px; }
-.heading p, .muted, .quota, .metric p { color: var(--muted); }
+.heading p, .muted, .metric p { color: var(--muted); }
 .heading p, .auth p { margin: 12px 0 0; line-height: 1.5; }
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 9px 22px #19253d07; }
 .selection-form { padding: clamp(15px, 3vw, 26px); }
@@ -48,11 +51,13 @@ input[type=checkbox] { width: 17px; height: 17px; flex: none; accent-color: var(
 .button { display: inline-block; border: 0; border-radius: 9px; background: var(--accent); color: white; cursor: pointer; font-weight: 700; min-height: 43px; padding: 11px 16px; }
 .button:hover { background: var(--accent-dark); }
 .button:disabled { background: #d0d9eb; color: #46566e; cursor: default; }
-.quota { display: block; font-size: 12px; margin-top: 6px; }
 .history { margin-top: 30px; }
 .history-row { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; margin-bottom: 6px; align-items: center; padding: 13px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--paper); color: var(--ink); text-decoration: none; }
 .history-row:hover { background: var(--soft); }
 .history-row > :last-child { text-align: right; }
+.history-row.report-entry { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+.entry-status { text-align: right; color: var(--accent-dark); }
+.history-row .entry-selection { grid-column: 1 / -1; text-align: left; color: var(--muted); line-height: 1.4; }
 .notice { padding: 12px 15px; border: 1px solid #dccc9d; color: #5e451a; background: #fff7e2; border-radius: 9px; margin: 0 0 17px; }
 .success { border-color: #98cbb6; color: #1c5f45; background: #e8f5ee; }
 .back { display: inline-block; margin-bottom: 12px; }
@@ -68,6 +73,7 @@ details p { margin: 7px 0 0; }
 .report-example summary { color: var(--ink); font-weight: 700; }
 .report-example p { margin: 12px 0; }
 .report-example .table-container { border: 1px solid var(--line); border-radius: 9px; }
+.example-sources { margin: 12px 0 0; padding-left: 19px; font-size: 14px; line-height: 1.6; }
 .progress, .metric, .source-card { padding: 21px; }
 .sources { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
 .source-card p, .source-card ul { margin: 8px 0 0; }
@@ -82,6 +88,7 @@ details p { margin: 7px 0 0; }
 .metric p { margin-bottom: 8px; }
 @media (max-width: 640px) {
   .container { padding: 25px 14px 45px; }
+  .site-footer p { padding-right: 14px; padding-left: 14px; }
   .topbar-inner { align-items: flex-start; flex-wrap: wrap; padding: 12px 14px; gap: 8px; }
   nav { gap: 13px; }
   .choices, .metric-grid { grid-template-columns: 1fr; gap: 17px; }

@@ -10,10 +10,10 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 
-from card_sources import BANKS, PARAMETERS, REPORT_PARAMETER_LABELS
+from card_sources import ACTIVE_BANKS, BANKS, PARAMETERS, REPORT_PARAMETER_LABELS
 from .forms import PhoneForm, RegistrationForm
 from .models import Report, ReportEvent
-from .services import available, reserve
+from .services import DAILY_LIMIT, available, reserve
 
 
 def register(request):
@@ -58,10 +58,26 @@ def sign_out(request):
 @login_required
 def home(request):
     return render(request, "reports/home.html", {
-        "banks": BANKS, "parameters": PARAMETERS, "key": uuid4(),
+        "banks": ACTIVE_BANKS, "parameters": PARAMETERS, "key": uuid4(),
         "default_banks": ("sber", "tbank"), "default_parameters": ("issue", "service"),
-        "history": Report.objects.filter(owner=request.user, training=False).order_by("-created_at")[:20],
+        "daily_limit": DAILY_LIMIT,
         "available": available(request.user, timezone.localdate()),
+    })
+
+
+def report_selection(job):
+    return {
+        "bank_names": [BANKS[bank_id].name for bank_id in job.bank_ids],
+        "parameter_names": [REPORT_PARAMETER_LABELS[key] for key in job.parameters],
+    }
+
+
+@never_cache
+@login_required
+def history(request):
+    reports = Report.objects.filter(owner=request.user, training=False).order_by("-created_at")[:20]
+    return render(request, "reports/history.html", {
+        "entries": [{"job": job, **report_selection(job)} for job in reports],
     })
 
 
@@ -70,22 +86,26 @@ def home(request):
 def start_report(request):
     chosen_banks = request.POST.getlist("bank")
     chosen_parameters = request.POST.getlist("parameter")
-    if (not chosen_banks or not chosen_parameters or
-            not set(chosen_banks) <= BANKS.keys() or not set(chosen_parameters) <= PARAMETERS.keys()):
+    if not chosen_banks or not chosen_parameters:
         messages.error(request, "Выберите хотя бы один банк и один параметр.")
+        return redirect("home")
+    if not set(chosen_banks) <= ACTIVE_BANKS.keys() or not set(chosen_parameters) <= PARAMETERS.keys():
+        messages.error(request, "Выберите банки и параметры из списка на странице.")
         return redirect("home")
     try:
         key = UUID(request.POST.get("key", ""))
     except ValueError:
         messages.error(request, "Обновите страницу перед запуском отчёта.")
         return redirect("home")
+    day = timezone.localdate()
     job = reserve(
-        request.user, timezone.localdate(), key,
-        [bank for bank in BANKS if bank in chosen_banks],
+        request.user, day, key,
+        [bank for bank in ACTIVE_BANKS if bank in chosen_banks],
         [param for param in PARAMETERS if param in chosen_parameters],
     )
     if job is None:
-        messages.error(request, "Можно сформировать 3 отчёта в день. Лимит обновится в 00:00 МСК.")
+        if available(request.user, day):
+            messages.error(request, "Обновите страницу перед запуском отчёта.")
         return redirect("home")
     return redirect("report", pk=job.pk)
 
@@ -105,7 +125,9 @@ def report(request, pk):
                            for bank in job.bank_ids])
         for key in job.parameters
     ]
-    return render(request, "reports/report.html", {"job": job, "columns": columns, "rows": rows})
+    return render(request, "reports/report.html", {
+        "job": job, "columns": columns, "rows": rows, **report_selection(job),
+    })
 
 
 @never_cache

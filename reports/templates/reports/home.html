@@ -1,10 +1,12 @@
 {% extends "reports/base.html" %}
-{% block title %}Отчёты · Сигнал{% endblock %}
+{% block title %}Создать отчёт · Сигнал{% endblock %}
 {% block content %}
-<div class="heading" id="new-report">
+<div class="heading">
   <h1>Сравнение дебетовых карт</h1>
   <p>Выберите банки и параметры для проверки на официальных сайтах.</p>
+  <p>Можно создать до {{ daily_limit }} отчётов в день. Сегодня доступно <strong>{{ available }} из {{ daily_limit }}</strong>.</p>
 </div>
+{% if not available %}<p class="notice" role="status">Дневной лимит исчерпан. Новый отчёт можно создать после обновления лимита в 00:00 МСК.</p>{% endif %}
 <form class="card selection-form" action="{% url 'start_report' %}" method="post" data-report-form>
   {% csrf_token %}
   <input type="hidden" name="key" value="{{ key }}">
@@ -25,40 +27,29 @@
     </fieldset>
   </div>
   <div class="actions">
-    <div>
-      <button class="button" type="submit" {% if not available %}disabled{% endif %}>Сформировать отчёт</button>
-      <small class="quota">Доступно сегодня {{ available }} из 3 · обновление в 00:00 МСК</small>
-    </div>
+    <button class="button" type="submit"{% if not available %} disabled{% endif %}>Сформировать отчёт</button>
     <p class="notice" data-form-error hidden role="alert"></p>
   </div>
 </form>
 <details class="card report-example">
   <summary>Пример отчёта</summary>
-  <p>Условные значения показывают, как выглядит сравнение.</p>
+  <p>Условия по результатам проверки от 6 декабря 2026 года.</p>
   <div class="table-container" tabindex="0" role="region" aria-label="Пример сравнительной таблицы">
     <table>
       <thead>
-        <tr><th scope="col">Параметр</th><th scope="col">Банк А</th><th scope="col">Банк Б</th></tr>
+        <tr><th scope="col">Параметр</th><th scope="col">ВТБ<small>Дебетовая карта «Мир»</small></th><th scope="col">Т-Банк<small>Black</small></th></tr>
       </thead>
       <tbody>
-        <tr><th scope="row">Стоимость выпуска</th><td>0 ₽</td><td>0 ₽</td></tr>
-        <tr><th scope="row">Тариф обслуживания</th><td>0 ₽ в месяц</td><td>99 ₽ в месяц</td></tr>
-        <tr><th scope="row">Количество категорий кешбэка</th><td>3 на выбор в месяц</td><td>Число категорий не подтверждено</td></tr>
-        <tr><th scope="row">Размер кешбэка и лимит</th><td>До 8% · до 2 000 ₽ в месяц</td><td>До 12% · до 3 500 ₽ за расчётный период</td></tr>
+        <tr><th scope="row">Стоимость выпуска</th><td>0 ₽ в пакете «Мультикарта»</td><td>0 ₽</td></tr>
+        <tr><th scope="row">Тариф обслуживания</th><td>0 ₽</td><td>99 ₽ за расчётный период, при выполнении условий — 0 ₽</td></tr>
+        <tr><th scope="row">Количество категорий кешбэка</th><td>3 на базовом уровне</td><td>4 на выбор ежемесячно</td></tr>
+        <tr><th scope="row">Размер кешбэка и лимит</th><td>До 15% в выбранных категориях, до 3 000 ₽ в месяц</td><td>До 15% в выбранных категориях, до 3 000 ₽ за расчётный период</td></tr>
       </tbody>
     </table>
   </div>
+  <ul class="example-sources" aria-label="Источники примера">
+    <li>ВТБ · <a href="https://www.vtb.ru/media-files/vtb.ru/sitepages/tarify/chastnim-licam/t_pbu_05_12_2026.xlsx">Тарифный сборник от 5 декабря</a> · <a href="https://www.vtb.ru/tarify/chastnim-licam/">Комиссии</a> · <a href="https://www.vtb.ru/personal/karty/programma-loyalnosti/">Программа лояльности</a> · <a href="https://www.vtb.ru/personal/karty/debetovye/multikarta/">Условия карты</a></li>
+    <li>Т-Банк · <a href="https://www.tbank.ru/bank/help/debit-cards/tinkoff-black/get-tinkoff-black/service-fee/">Выпуск и обслуживание</a> · <a href="https://www.tbank.ru/bank/help/debit-cards/tinkoff-black/earn-with-card/regular-cashback/">Правила кешбэка</a></li>
+  </ul>
 </details>
-<section class="history" aria-labelledby="history-heading">
-  <h2 id="history-heading">История отчётов</h2>
-  {% for item in history %}
-    <a class="history-row" href="{% url 'report' item.pk %}">
-      <span>{{ item.created_at|date:"d.m.Y · H:i" }} МСК</span>
-      <span>{{ item.bank_ids|length }} <span class="muted">из 4 банков</span></span>
-      <span>{{ item.get_state_display }} <span aria-hidden="true">→</span></span>
-    </a>
-  {% empty %}
-    <p class="muted">Здесь появятся сформированные отчёты.</p>
-  {% endfor %}
-</section>
 {% endblock %}

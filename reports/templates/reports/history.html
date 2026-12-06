@@ -1,0 +1,15 @@
+{% extends "reports/base.html" %}
+{% block title %}История отчётов · Сигнал{% endblock %}
+{% block content %}
+<div class="heading"><h1>История отчётов</h1></div>
+{% for entry in entries %}
+  <a class="history-row report-entry" href="{% url 'report' entry.job.pk %}">
+    <strong>{{ entry.job.created_at|date:"d.m.Y · H:i" }} МСК</strong>
+    <span class="entry-status">{{ entry.job.get_state_display }} <span aria-hidden="true">→</span></span>
+    <span class="entry-selection"><strong>Банки</strong> · {{ entry.bank_names|join:", " }}</span>
+    <span class="entry-selection"><strong>Параметры</strong> · {{ entry.parameter_names|join:", " }}</span>
+  </a>
+{% empty %}
+  <p class="muted">Здесь появятся сформированные отчёты.</p>
+{% endfor %}
+{% endblock %}

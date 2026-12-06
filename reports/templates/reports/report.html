@@ -1,10 +1,14 @@
 {% extends "reports/base.html" %}
 {% block title %}Отчёт · Сигнал{% endblock %}
 {% block content %}
-<a class="back" href="{% url 'home' %}#history-heading">← История отчётов</a>
+<a class="back" href="{% url 'history' %}">← История отчётов</a>
 <div class="heading">
   <h1>Сравнительный отчёт</h1>
   {% if job.checked_at %}<p>Проверено {{ job.checked_at|date:"d.m.Y в H:i" }} МСК</p>{% endif %}
+  {% if not job.result %}
+    <p><strong>Банки</strong> · {{ bank_names|join:", " }}<br>
+      <strong>Параметры</strong> · {{ parameter_names|join:", " }}</p>
+  {% endif %}
 </div>
 {% if job.state == "queued" or job.state == "running" %}
 <section class="card progress" data-progress="{% url 'report_status' job.pk %}">

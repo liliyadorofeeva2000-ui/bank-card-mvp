@@ -15,9 +15,8 @@
       <a class="brand" href="{% url 'home' %}"><span class="brand-mark" aria-hidden="true">▥</span> Сигнал</a>
       {% if user.is_authenticated %}
       <nav aria-label="Основная навигация">
-        <a href="{% url 'home' %}#new-report">Создать отчёт</a>
-        <a href="{% url 'home' %}#history-heading">История отчётов</a>
-        <a href="{% url 'metrics' %}">Статистика отчётов</a>
+        <a href="{% url 'home' %}"{% if request.resolver_match.url_name == "home" %} aria-current="page"{% endif %}>Создать отчёт</a>
+        <a href="{% url 'history' %}"{% if request.resolver_match.url_name == "history" %} aria-current="page"{% endif %}>История отчётов</a>
         <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="text-button">Выйти</button></form>
       </nav>
       {% endif %}
@@ -27,5 +26,8 @@
     {% for message in messages %}<p class="notice" role="alert">{{ message }}</p>{% endfor %}
     {% block content %}{% endblock %}
   </main>
+  <footer class="site-footer">
+    <p>При создании отчёта «Сигнал» проверяет открытые страницы и действующие тарифные документы банков. В отчёте указаны источники и время проверки.</p>
+  </footer>
 </body>
 </html>

@@ -59,6 +59,7 @@ BANKS = {
                   "https://www.tbank.ru/cards/debit-cards/tinkoff-black/",
                   ("tbank.ru", "tinkoff.ru"), r"\bblack\b"),
 }
+ACTIVE_BANKS = {bank_id: BANKS[bank_id] for bank_id in ("vtb", "sber", "tbank")}
 
 MISSING = {"status": "unconfirmed", "value": "Не удалось подтвердить", "evidence": ""}
 UNAVAILABLE = {"status": "unavailable", "value": "Источник недоступен", "evidence": ""}
@@ -912,10 +913,11 @@ if __name__ == "__main__":
     from zoneinfo import ZoneInfo
 
     parser = argparse.ArgumentParser(description="Проверка официальных страниц банков")
-    parser.add_argument("banks", nargs="*", metavar="BANK", help="vtb, sber, alfa, tbank")
+    bank_names = ", ".join(ACTIVE_BANKS)
+    parser.add_argument("banks", nargs="*", metavar="BANK", help=bank_names)
     args = parser.parse_args()
-    if not set(args.banks) <= BANKS.keys():
-        parser.error("Допустимые банки: vtb, sber, alfa, tbank")
-    print(json.dumps(collect(args.banks or list(BANKS), list(PARAMETERS),
+    if not set(args.banks) <= ACTIVE_BANKS.keys():
+        parser.error(f"Допустимые банки: {bank_names}")
+    print(json.dumps(collect(args.banks or list(ACTIVE_BANKS), list(PARAMETERS),
                              datetime.now(ZoneInfo("Europe/Moscow"))),
                      ensure_ascii=False, indent=2))
