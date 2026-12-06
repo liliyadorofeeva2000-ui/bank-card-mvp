@@ -59,6 +59,7 @@ def sign_out(request):
 def home(request):
     return render(request, "reports/home.html", {
         "banks": BANKS, "parameters": PARAMETERS, "key": uuid4(),
+        "default_banks": ("sber", "tbank"), "default_parameters": ("issue", "service"),
         "history": Report.objects.filter(owner=request.user, training=False).order_by("-created_at")[:20],
         "available": available(request.user, timezone.localdate()),
     })

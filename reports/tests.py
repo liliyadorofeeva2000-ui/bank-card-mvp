@@ -11,7 +11,7 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from card_sources import (BANKS, TBANK_TARIFF_HELP, Snapshot, complete_tbank_tariffs,
+from card_sources import (BANKS, TBANK_TARIFF_HELP, Snapshot, collect, complete_tbank_tariffs,
                           document_links, evidence, extract, missing_result)
 from .models import Report, ReportEvent
 from .services import available, claim, finish, process, reserve
@@ -67,6 +67,22 @@ class ExtractionTests(TestCase):
         self.assertEqual(result["cells"]["designs"]["status"], "unavailable")
         self.assertEqual(result["cells"]["offers"]["status"], "unavailable")
         self.assertEqual(result["sources"], [bank.url, TBANK_TARIFF_HELP])
+
+    def test_confirmed_tariff_comparison_does_not_launch_a_browser(self):
+        banks = ["sber", "tbank"]
+        keys = ["issue", "service"]
+        outcomes = {
+            bank_id: {
+                "cells": {key: evidence("0 ₽", "Тестовый ответ банка") for key in keys},
+                "sources": [BANKS[bank_id].url], "issue": "",
+            }
+            for bank_id in banks
+        }
+        with patch("card_sources.collect_direct_tariffs", side_effect=lambda bank_id, *_: outcomes[bank_id]), \
+                patch("playwright.async_api.async_playwright") as browser:
+            result = collect(banks, keys, timezone.now())
+        browser.assert_not_called()
+        self.assertEqual(result, outcomes)
 
 
 class UserFlowTests(TestCase):

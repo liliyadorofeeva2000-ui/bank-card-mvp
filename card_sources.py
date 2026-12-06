@@ -64,6 +64,8 @@ DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
 DESIGN = re.compile(r"\b(?:дизайн(?:ов|а)?|вариант(?:ов|а)?\s+оформления)\b", re.I)
 TBANK_TARIFF_HELP = ("https://www.tbank.ru/bank/help/debit-cards/tinkoff-black/"
                      "get-tinkoff-black/service-fee/")
+DIRECT_TARIFF_BANKS = {"sber", "tbank"}
+TARIFF_KEYS = {"issue", "service"}
 
 
 @dataclass
@@ -576,8 +578,37 @@ async def collect_bank(browser, bank, keys, now):
         await context.close()
 
 
+async def collect_direct_tariffs(bank_id, keys, now):
+    bank = BANKS[bank_id]
+    result = missing_result(bank, keys, "")
+    try:
+        if bank_id == "sber":
+            return await asyncio.to_thread(complete_sber_tariffs, bank, result, keys, now)
+        return await asyncio.to_thread(complete_tbank_tariffs, bank, result, keys)
+    except Exception:
+        logger.exception("Не удалось прочитать тарифы %s", bank.name)
+        return result
+
+
 async def collect_live(bank_ids, keys, now):
-    from playwright.async_api import async_playwright
+    tariff_banks = [bank_id for bank_id in bank_ids
+                    if bank_id in DIRECT_TARIFF_BANKS and TARIFF_KEYS.intersection(keys)]
+    tariff_results = dict(zip(tariff_banks, await asyncio.gather(*(
+        collect_direct_tariffs(bank_id, keys, now) for bank_id in tariff_banks
+    ))))
+    confirmed = {
+        bank_id: {key: cell for key, cell in result["cells"].items() if cell["status"] == "confirmed"}
+        for bank_id, result in tariff_results.items()
+    }
+    remaining = {
+        bank_id: [key for key in keys if key not in confirmed.get(bank_id, {})]
+        for bank_id in bank_ids
+    }
+    pending = [bank_id for bank_id in bank_ids if remaining[bank_id]]
+    if not pending:
+        return tariff_results
+
+    from playwright.async_api import Error, async_playwright
 
     options = {}
     if os.environ.get("MVP_BROWSER_CHANNEL"):
@@ -586,25 +617,36 @@ async def collect_live(bank_ids, keys, now):
         options["chromium_sandbox"] = True
     browser_limit = asyncio.Semaphore(2)
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**options)
         try:
+            browser = await playwright.chromium.launch(**options)
+        except Error:
+            logger.exception("Не удалось запустить браузер для проверки источников")
+            page_results = {
+                bank_id: missing_result(BANKS[bank_id], remaining[bank_id], "Не удалось запустить проверку сайта")
+                for bank_id in pending
+            }
+        else:
             async def visit(bank_id):
                 bank = BANKS[bank_id]
+                selected = remaining[bank_id]
                 async with browser_limit:
                     try:
-                        outcome = await asyncio.wait_for(collect_bank(browser, bank, keys, now), timeout=24)
-                    except (TimeoutError, RuntimeError):
-                        outcome = missing_result(bank, keys)
-                    if bank_id == "sber":
-                        return await asyncio.to_thread(complete_sber_tariffs, bank, outcome, keys, now)
-                    if bank_id == "tbank":
-                        return await asyncio.to_thread(complete_tbank_tariffs, bank, outcome, keys)
-                    return outcome
+                        return await asyncio.wait_for(collect_bank(browser, bank, selected, now), timeout=24)
+                    except (TimeoutError, RuntimeError, Error):
+                        return missing_result(bank, selected)
 
-            results = await asyncio.gather(*(visit(bank_id) for bank_id in bank_ids))
-            return dict(zip(bank_ids, results))
-        finally:
-            await browser.close()
+            try:
+                page_results = dict(zip(pending, await asyncio.gather(*(visit(bank_id) for bank_id in pending))))
+            finally:
+                await browser.close()
+
+    for bank_id in pending:
+        outcome = page_results[bank_id]
+        if bank_id in tariff_results:
+            outcome["cells"].update(confirmed[bank_id])
+            outcome["sources"] = distinct(outcome["sources"] + tariff_results[bank_id]["sources"])
+        tariff_results[bank_id] = outcome
+    return {bank_id: tariff_results[bank_id] for bank_id in bank_ids}
 
 
 def collect(bank_ids, keys, now):
