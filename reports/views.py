@@ -10,7 +10,7 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 
-from card_sources import BANKS, PARAMETERS
+from card_sources import BANKS, PARAMETERS, REPORT_PARAMETER_LABELS
 from .forms import PhoneForm, RegistrationForm
 from .models import Report, ReportEvent
 from .services import available, reserve
@@ -101,7 +101,7 @@ def report(request, pk):
         for bank in job.bank_ids
     ]
     rows = [
-        (PARAMETERS[key], [job.result.get(bank, {}).get("cells", {}).get(key)
+        (REPORT_PARAMETER_LABELS[key], [job.result.get(bank, {}).get("cells", {}).get(key)
                            for bank in job.bank_ids])
         for key in job.parameters
     ]

@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 PARAMETERS = {
     "issue": "Стоимость выпуска",
     "service": "Тариф обслуживания",
+    "cashback_categories": "Количество категорий кешбэка",
+    "cashback_amount": "Размер кешбэка и лимит",
+}
+REPORT_PARAMETER_LABELS = {
+    **PARAMETERS,
     "offers": "Акции",
     "designs": "Количество дизайнов",
 }
@@ -64,8 +69,16 @@ DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
 DESIGN = re.compile(r"\b(?:дизайн(?:ов|а)?|вариант(?:ов|а)?\s+оформления)\b", re.I)
 TBANK_TARIFF_HELP = ("https://www.tbank.ru/bank/help/debit-cards/tinkoff-black/"
                      "get-tinkoff-black/service-fee/")
+TBANK_CASHBACK_HELP = ("https://www.tbank.ru/bank/help/debit-cards/tinkoff-black/"
+                       "earn-with-card/regular-cashback/")
+SBER_CASHBACK_RULES = "https://digital.sber.ru/common/img/spasibo/docs/loyalty/rules_011126.pdf"
+VTB_CASHBACK_PROGRAM = "https://www.vtb.ru/personal/karty/programma-loyalnosti/"
+ALFA_CASHBACK_PROGRAM = "https://alfabank.ru/lp/Loyalty/"
 DIRECT_TARIFF_BANKS = {"sber", "tbank"}
 TARIFF_KEYS = {"issue", "service"}
+CASHBACK_KEYS = {"cashback_categories", "cashback_amount"}
+PERCENT = r"до\s+\d{1,2}(?:[.,]\d+)?\s*%"
+COUNT = r"\d[\d \u00a0\u202f]*"
 
 
 @dataclass
@@ -139,6 +152,16 @@ def clean(text):
 
 def evidence(value, fragment):
     return {"status": "confirmed", "value": clean(value)[:520], "evidence": clean(fragment)[:600]}
+
+
+def cashback_size(rate, limit, fragment):
+    value = f"{rate or 'Ставка не подтверждена'} · {limit or 'Лимит не подтверждён'}"
+    return {
+        **evidence(value, fragment),
+        "status": "confirmed" if rate and limit else "unconfirmed",
+        "rate": rate,
+        "limit": limit,
+    }
 
 
 def bundled_free_card_fees(lines):
@@ -224,6 +247,27 @@ def extract_designs(page):
     return None
 
 
+def extract_landing_cashback(page):
+    text = clean(page.text)
+    if page.url.rstrip("/") in {BANKS["sber"].url.rstrip("/"),
+                               "https://digital.sber.ru/ru/person/bank_cards/debit/sberkarta"}:
+        results = {}
+        categories = re.search(
+            r"без подписки.{0,220}?(\d{1,2})\s+категори[ийя]\s+к[еэ]шб[еэ]ка на выбор каждый месяц", text, re.I,
+        )
+        if categories:
+            results["cashback_categories"] = evidence(f"{categories[1]} на выбор в месяц без подписки", categories[0])
+        rate = re.search(rf"получайте\s+({PERCENT})\s+в категориях месяца\b", text, re.I)
+        if rate:
+            results["cashback_amount"] = cashback_size(rate[1], "", rate[0])
+        return results
+    if page.url.rstrip("/") == BANKS["vtb"].url.rstrip("/"):
+        amount = re.search(rf"({PERCENT})\s+в категориях,?\s+максимально\s+({PRICE})\s+в месяц", text, re.I)
+        if amount:
+            return {"cashback_amount": cashback_size(amount[1], f"до {amount[2]} в месяц", amount[0])}
+    return {}
+
+
 def extract(page, keys, now):
     lines = [clean(line) for line in page.text.splitlines() if clean(line)]
     bundled = bundled_free_card_fees(lines)
@@ -234,8 +278,9 @@ def extract(page, keys, now):
         "designs": lambda: extract_designs(page),
     }
     results = {}
+    cashback = extract_landing_cashback(page) if CASHBACK_KEYS.intersection(keys) else {}
     for key in keys:
-        result = rules[key]()
+        result = cashback.get(key) if key in CASHBACK_KEYS else rules[key]()
         if result:
             results[key] = {**result, "source": page.url}
     return results
@@ -409,7 +454,12 @@ def complete_sber_tariffs(bank, result, keys, now):
     return result
 
 
-def tbank_tariff_values(data, keys):
+def plain_html(fragment):
+    without_hints = re.sub(r"<hint\b[^>]*>.*?</hint\s*>", "", fragment, flags=re.I | re.S)
+    return clean(unescape(re.sub(r"<[^>]+>", "", without_hints)))
+
+
+def faq_paragraphs(data):
     script = re.search(
         rb"""<script\b[^>]*\btype\s*=\s*(["'])application/ld\+json\1[^>]*>(.*?)</script\s*>""",
         data, re.I | re.S,
@@ -424,8 +474,12 @@ def tbank_tariff_values(data, keys):
         answer = question.get("acceptedAnswer", {}).get("text", "")
         paragraph = re.search(r"<p\b[^>]*>(.*?)</p\s*>", answer, re.I | re.S)
         if paragraph:
-            paragraphs[clean(question["name"]).casefold()] = clean(unescape(re.sub(r"<[^>]+>", "", paragraph[1])))
+            paragraphs[clean(question["name"]).casefold()] = plain_html(paragraph[1])
+    return paragraphs
 
+
+def tbank_tariff_values(data, keys):
+    paragraphs = faq_paragraphs(data)
     service = paragraphs.get("сколько стоит обслуживание карты black?", "")
     if not service:
         return {}
@@ -462,6 +516,130 @@ def complete_tbank_tariffs(bank, result, keys):
         result["cells"].update(values)
         result["sources"] = distinct([*result["sources"], TBANK_TARIFF_HELP])
     return result
+
+
+def tbank_cashback_values(data, keys):
+    answers = faq_paragraphs(data)
+    selection = next((answer for question, answer in answers.items()
+                      if re.fullmatch(r"как получать повышенный к[еэ]шб[еэ]к за покупки по карте black\?", question)), "")
+    if not selection:
+        return {}
+    values = {}
+    category_count = re.search(
+        r"выбирайте\s+(\d{1,2}|одну|две|три|четыре|пять|шесть|семь|восемь|девять)\s+категори[ийю]",
+        selection, re.I,
+    )
+    if "cashback_categories" in keys and category_count:
+        count = category_count[1].casefold()
+        names = dict(zip(("одну", "две", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять"), range(1, 10)))
+        values["cashback_categories"] = evidence(f"{names.get(count, count)} на выбор в месяц", selection)
+    if "cashback_amount" in keys:
+        heading = re.search(rb"<h1\b[^>]*>(.*?)</h1\s*>", data, re.I | re.S)
+        label = plain_html(heading[1].decode("utf-8")) if heading else ""
+        rate = re.fullmatch(rf"к[еэ]шб[еэ]к\s+({PERCENT})\s+за обычные покупки", label, re.I)
+        limit_text = next((answer for question, answer in answers.items()
+                           if re.fullmatch(r"сколько к[еэ]шб[еэ]ка можно получить за расч[её]тный период\?", question)), "")
+        limit = re.match(rf"лимит к[еэ]шб[еэ]ка\s*[—–-]\s*({PRICE})\s+за расч[её]тный период\b", limit_text, re.I)
+        if rate and limit:
+            values["cashback_amount"] = cashback_size(rate[1], f"до {limit[1]} за расчётный период",
+                                                     f"{label}. {limit[0]}.")
+    return values
+
+
+def sber_cashback_values(data, keys, now):
+    import pdfplumber
+
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        cover = clean(pdf.pages[0].extract_text() or "")
+        edition = re.search(r"редакция документа с\s+(\d{2}\.\d{2}\.\d{4})", cover, re.I)
+        if not edition or datetime.strptime(edition[1], "%d.%m.%Y").date() > now.date():
+            return {}, SBER_CASHBACK_RULES
+        for page in pdf.pages[30:52]:
+            text = page.extract_text() or ""
+            if "КАРТА СБЕРКАРТА и/или ПЛАТЕЖНЫЙ СЧЕТ" not in text:
+                continue
+            table = page.extract_table() or []
+            for heading, row in zip(table, table[1:]):
+                if len(row) != 10 or "КАРТА СБЕРКАРТА и/или ПЛАТЕЖНЫЙ СЧЕТ" not in clean(" ".join(filter(None, heading))):
+                    continue
+                if not re.fullmatch(r"\d{1,2}", row[1] or "") or not re.fullmatch(COUNT, row[7] or ""):
+                    continue
+                count, limit = row[1], clean(row[7])
+                source = f"{SBER_CASHBACK_RULES}#page={page.page_number}"
+                fragment = (f"Правила СберСпасибо, редакция с {edition[1]}. СберКарта: "
+                            f"{count} категории, суммарный лимит {limit} бонусов за расчётный период.")
+                values = {
+                    "cashback_categories": evidence(f"{count} на выбор за расчётный период", fragment),
+                    "cashback_amount": cashback_size("", f"до {limit} бонусов за расчётный период", fragment),
+                }
+                return {key: value for key, value in values.items() if key in keys}, source
+    return {}, SBER_CASHBACK_RULES
+
+
+def program_cashback_values(bank_id, text):
+    values = {}
+    if bank_id == "vtb":
+        card = re.search(r"дебетовая карта для жизни(.{0,450}?)зарплатная карта ВТБ", text, re.I)
+        if not card:
+            return values
+        categories = re.search(r"(\d{1,2})\s+категори[ийя]\s+доступн[ыо]\s+клиенту на базовом уровне", text, re.I)
+        rate = re.search(rf"({PERCENT})\s+к[еэ]шб[еэ]к в категориях", card[1], re.I)
+        cap = re.search(rf"к[еэ]шб[еэ]к рублями\s+(до\s+({PRICE})\s+в месяц)", text, re.I)
+        listed_limit = re.search(rf"до\s+({PRICE})\s+к[еэ]шб[еэ]к за покупки (?:по карте|ежемесячно)", card[1], re.I)
+        if categories:
+            values["cashback_categories"] = evidence(f"{categories[1]} на базовом уровне", categories[0])
+        elif categories := re.search(r"(\d{1,2}\s+из\s+\d{1,2})\s+категорий на выбор", card[1], re.I):
+            values["cashback_categories"] = evidence(categories[1], categories[0])
+        if cap and listed_limit and cap[2] == listed_limit[1]:
+            values["cashback_amount"] = cashback_size(rate[1] if rate else "", cap[1], card[1])
+    elif bank_id == "alfa":
+        categories = re.search(r"выберите\s+(\d{1,2})\s+категори[ийя]\s+с к[еэ]шб[еэ]ком", text, re.I)
+        rate = re.search(rf"вы можете получать к[еэ]шб[еэ]к\s+({PERCENT}),\s+а по картам Alfa Only", text, re.I)
+        cap = re.search(rf"всего можно получить до\s+({COUNT})\s+в месяц, с картой Alfa Only", text, re.I)
+        units = re.search(rf"до\s+({COUNT})\s+или\s+{COUNT}\s+рублей по категорийному к[еэ]шб[еэ]ку", text, re.I)
+        if categories:
+            values["cashback_categories"] = evidence(f"{categories[1]} на выбор в месяц", categories[0])
+        if rate and cap and units and cap[1] == units[1]:
+            values["cashback_amount"] = cashback_size(rate[1], f"до {cap[1]} ₽ в месяц", f"{rate[0]}. {cap[0]}. {units[0]}.")
+    return values
+
+
+def update_from_source(result, values, url):
+    if values:
+        result["cells"].update({key: {**value, "source": url} for key, value in values.items()})
+        result["sources"] = distinct([*result["sources"], url])
+    return result
+
+
+def complete_tbank_cashback(bank, result, keys):
+    if not CASHBACK_KEYS.intersection(keys):
+        return result
+    _, headers, data = verified_fetch(bank, TBANK_CASHBACK_HELP)
+    if headers.get("content-type", "").split(";", 1)[0].lower() != "text/html":
+        return result
+    return update_from_source(result, tbank_cashback_values(data, keys), TBANK_CASHBACK_HELP)
+
+
+def complete_program_cashback(bank_id, result, keys, now):
+    if not CASHBACK_KEYS.intersection(keys):
+        return result
+    bank = BANKS[bank_id]
+    if bank_id == "tbank":
+        return complete_tbank_cashback(bank, result, keys)
+    if bank_id == "sber":
+        _, _, data = verified_fetch(bank, SBER_CASHBACK_RULES)
+        if data.startswith(b"%PDF"):
+            values, source = sber_cashback_values(data, keys, now)
+            return update_from_source(result, values, source)
+        return result
+    source = VTB_CASHBACK_PROGRAM if bank_id == "vtb" else ALFA_CASHBACK_PROGRAM
+    _, headers, data = verified_fetch(bank, source)
+    if headers.get("content-type", "").split(";", 1)[0].lower() != "text/html":
+        return result
+    html = re.sub(r"<(script|style|template|noscript)\b[^>]*>.*?</\1\s*>", " ", data.decode("utf-8"), flags=re.I | re.S)
+    text = clean(unescape(re.sub(r"<[^>]+>", " ", html)))
+    values = {key: value for key, value in program_cashback_values(bank_id, text).items() if key in keys}
+    return update_from_source(result, values, source)
 
 
 async def read_pdf(context, bank, url, verified):
@@ -578,27 +756,50 @@ async def collect_bank(browser, bank, keys, now):
         await context.close()
 
 
-async def collect_direct_tariffs(bank_id, keys, now):
+async def collect_direct_sources(bank_id, keys, now):
     bank = BANKS[bank_id]
     result = missing_result(bank, keys, "")
     try:
         if bank_id == "sber":
-            return await asyncio.to_thread(complete_sber_tariffs, bank, result, keys, now)
-        return await asyncio.to_thread(complete_tbank_tariffs, bank, result, keys)
+            result = await asyncio.to_thread(complete_sber_tariffs, bank, result, keys, now)
+        elif bank_id == "tbank":
+            result = await asyncio.to_thread(complete_tbank_tariffs, bank, result, keys)
+        return await asyncio.to_thread(complete_program_cashback, bank_id, result, keys, now)
+    except HTTPError as exc:
+        logger.warning("Дополнительный источник %s вернул HTTP %s", bank.name, exc.code)
+        return result
     except Exception:
-        logger.exception("Не удалось прочитать тарифы %s", bank.name)
+        logger.exception("Не удалось прочитать дополнительный источник %s", bank.name)
         return result
 
 
+def merge_cashback_amount(outcome, direct):
+    key = "cashback_amount"
+    initial = direct["cells"].get(key, {})
+    page = outcome["cells"].get(key, {})
+    if not initial.get("evidence") or page.get("status") == "confirmed":
+        return
+    if not page.get("evidence"):
+        outcome["cells"][key] = initial
+        return
+    rate = page.get("rate") or initial.get("rate", "")
+    limit = page.get("limit") or initial.get("limit", "")
+    outcome["cells"][key] = {
+        **cashback_size(rate, limit, f'{page["evidence"]} {initial["evidence"]}'),
+        "source": page.get("source") or initial.get("source"),
+    }
+
+
 async def collect_live(bank_ids, keys, now):
-    tariff_banks = [bank_id for bank_id in bank_ids
-                    if bank_id in DIRECT_TARIFF_BANKS and TARIFF_KEYS.intersection(keys)]
-    tariff_results = dict(zip(tariff_banks, await asyncio.gather(*(
-        collect_direct_tariffs(bank_id, keys, now) for bank_id in tariff_banks
+    direct_banks = [bank_id for bank_id in bank_ids
+                    if CASHBACK_KEYS.intersection(keys)
+                    or (bank_id in DIRECT_TARIFF_BANKS and TARIFF_KEYS.intersection(keys))]
+    direct_results = dict(zip(direct_banks, await asyncio.gather(*(
+        collect_direct_sources(bank_id, keys, now) for bank_id in direct_banks
     ))))
     confirmed = {
         bank_id: {key: cell for key, cell in result["cells"].items() if cell["status"] == "confirmed"}
-        for bank_id, result in tariff_results.items()
+        for bank_id, result in direct_results.items()
     }
     remaining = {
         bank_id: [key for key in keys if key not in confirmed.get(bank_id, {})]
@@ -606,7 +807,7 @@ async def collect_live(bank_ids, keys, now):
     }
     pending = [bank_id for bank_id in bank_ids if remaining[bank_id]]
     if not pending:
-        return tariff_results
+        return direct_results
 
     from playwright.async_api import Error, async_playwright
 
@@ -642,11 +843,12 @@ async def collect_live(bank_ids, keys, now):
 
     for bank_id in pending:
         outcome = page_results[bank_id]
-        if bank_id in tariff_results:
+        if bank_id in direct_results:
             outcome["cells"].update(confirmed[bank_id])
-            outcome["sources"] = distinct(outcome["sources"] + tariff_results[bank_id]["sources"])
-        tariff_results[bank_id] = outcome
-    return {bank_id: tariff_results[bank_id] for bank_id in bank_ids}
+            merge_cashback_amount(outcome, direct_results[bank_id])
+            outcome["sources"] = distinct(outcome["sources"] + direct_results[bank_id]["sources"])
+        direct_results[bank_id] = outcome
+    return {bank_id: direct_results[bank_id] for bank_id in bank_ids}
 
 
 def collect(bank_ids, keys, now):

@@ -12,7 +12,8 @@ from django.urls import reverse
 from django.utils import timezone
 
 from card_sources import (BANKS, TBANK_TARIFF_HELP, Snapshot, collect, complete_tbank_tariffs,
-                          document_links, evidence, extract, missing_result)
+                          document_links, evidence, extract, missing_result, program_cashback_values,
+                          tbank_cashback_values)
 from .models import Report, ReportEvent
 from .services import available, claim, finish, process, reserve
 from .views import metrics_for
@@ -78,11 +79,43 @@ class ExtractionTests(TestCase):
             }
             for bank_id in banks
         }
-        with patch("card_sources.collect_direct_tariffs", side_effect=lambda bank_id, *_: outcomes[bank_id]), \
+        with patch("card_sources.collect_direct_sources", side_effect=lambda bank_id, *_: outcomes[bank_id]), \
                 patch("playwright.async_api.async_playwright") as browser:
             result = collect(banks, keys, timezone.now())
         browser.assert_not_called()
         self.assertEqual(result, outcomes)
+
+    def test_cashback_uses_regular_card_limit_and_categories(self):
+        faq = {"@graph": [{"@type": "FAQPage", "mainEntity": [
+            {"name": "Как получать повышенный кэшбэк за покупки по карте Black?",
+             "acceptedAnswer": {"text": "<p>В конце месяца выбирайте четыре категории.</p>"}},
+            {"name": "Сколько кэшбэка можно получить за расчетный период?",
+             "acceptedAnswer": {"text": "<p>Лимит кэшбэка — 3 000 ₽ за расчетный период"
+                                        "<hint>Как считается период</hint>. По подписке — 30 000 ₽.</p>"}},
+        ]}]}
+        document = (f'<h1>Кэшбэк до 15% за обычные покупки</h1>'
+                    f'<script type="application/ld+json">{json.dumps(faq)}</script>').encode()
+        values = tbank_cashback_values(document, ["cashback_categories", "cashback_amount"])
+        self.assertEqual(values["cashback_categories"]["value"], "4 на выбор в месяц")
+        self.assertEqual(values["cashback_amount"]["value"], "до 15% · до 3 000 ₽ за расчётный период")
+
+    def test_vtb_cashback_uses_standard_card_section(self):
+        text = ("Кешбэк рублями до 3 000 ₽ в месяц. Карты под любые задачи. Дебетовая карта для жизни "
+                "До 3 000 ₽ Кешбэк за покупки по карте 3 из 8 Категорий на выбор До 15% Кешбэк в категориях "
+                "Оформить Подробнее. Зарплатная карта ВТБ 0 ₽. До 50% от партнёров.")
+        values = program_cashback_values("vtb", text)
+        self.assertEqual(values["cashback_categories"]["value"], "3 из 8")
+        self.assertEqual(values["cashback_amount"]["value"], "До 15% · до 3 000 ₽ в месяц")
+
+    def test_vtb_cashback_does_not_count_partner_discount_as_rate(self):
+        text = ("Кешбэк рублями до 3 000 ₽ в месяц или до 30 000 ₽ в год. "
+                "3 категории доступны клиенту на базовом уровне. Дебетовая карта для жизни "
+                "До 6% на WB Скидка с картой ВТБ До 3 000 ₽ Кешбэк за покупки ежемесячно "
+                "Оформить Подробнее. Зарплатная карта ВТБ.")
+        values = program_cashback_values("vtb", text)
+        self.assertEqual(values["cashback_categories"]["value"], "3 на базовом уровне")
+        self.assertEqual(values["cashback_amount"]["status"], "unconfirmed")
+        self.assertEqual(values["cashback_amount"]["value"], "Ставка не подтверждена · до 3 000 ₽ в месяц")
 
 
 class UserFlowTests(TestCase):
@@ -172,6 +205,21 @@ class UserFlowTests(TestCase):
         self.assertEqual(metrics_for(self.alice)["count"], 0)
         self.assertEqual(available(self.alice, timezone.localdate()), 3)
         self.assertIsNone(claim())
+
+    def test_replaced_parameters_are_visible_in_old_reports_only(self):
+        home = self.client.get(reverse("home"))
+        self.assertContains(home, 'value="cashback_categories"')
+        self.assertContains(home, 'value="cashback_amount"')
+        self.assertNotContains(home, 'value="offers"')
+        self.assertNotContains(home, 'value="designs"')
+        old_report = Report.objects.create(
+            pk=uuid4(), owner=self.alice, day=timezone.localdate(),
+            bank_ids=["vtb"], parameters=["offers", "designs"], state=Report.State.SAVED,
+            result={"vtb": missing_result(BANKS["vtb"], ["offers", "designs"])},
+        )
+        response = self.client.get(reverse("report", args=[old_report.pk]))
+        self.assertContains(response, "Акции")
+        self.assertContains(response, "Количество дизайнов")
 
     def test_failed_live_source_releases_slot(self):
         key, _ = self.submit(bank=["vtb"])
