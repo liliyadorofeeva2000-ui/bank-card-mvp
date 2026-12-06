@@ -13,7 +13,7 @@ from datetime import datetime
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
@@ -76,6 +76,8 @@ TBANK_CASHBACK_HELP = ("https://www.tbank.ru/bank/help/debit-cards/tinkoff-black
                        "earn-with-card/regular-cashback/")
 SBER_CASHBACK_RULES = "https://digital.sber.ru/common/img/spasibo/docs/loyalty/rules_011126.pdf"
 VTB_CASHBACK_PROGRAM = "https://www.vtb.ru/personal/karty/programma-loyalnosti/"
+VTB_CASHBACK_RULES = ("https://rabota.vtb.ru/media-files/vtb.ru/sitepages/personal/karty/"
+                      "programma-loyalnosti/usloviya_pl.pdf")
 ALFA_CASHBACK_PROGRAM = "https://alfabank.ru/lp/Loyalty/"
 VTB_TARIFF_INDEX = "https://www.vtb.ru/tarify/chastnim-licam/"
 ALFA_TARIFF_INDEX = "https://alfabank.ru/retail/tariffs/"
@@ -167,6 +169,10 @@ def cashback_size(rate, limit, fragment):
         "rate": rate,
         "limit": limit,
     }
+
+
+def is_source_timeout(error):
+    return isinstance(getattr(error, "reason", error), TimeoutError)
 
 
 def bundled_free_card_fees(lines):
@@ -615,6 +621,58 @@ def program_cashback_values(bank_id, text):
     return values
 
 
+def complete_vtb_cashback_document(bank, result, keys):
+    import pdfplumber
+
+    _, _, data = verified_fetch(bank, VTB_CASHBACK_RULES, headers=PUBLIC_SITE_HEADERS)
+    if not data.startswith(b"%PDF"):
+        return result
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        if not pdf.pages or not re.search(
+            r"правила программы лояльности [«\"]мультибонус[»\"] банка втб",
+            clean(pdf.pages[0].extract_text() or ""), re.I,
+        ):
+            return result
+        pending = set(keys)
+        for page in pdf.pages[:45]:
+            content = clean(page.extract_text() or "").casefold()
+            source = f"{VTB_CASHBACK_RULES}#page={page.page_number}"
+            if "cashback_categories" in pending and (
+                "предельное количество одновременно действующих категорий" in content
+                and "стандартные" in content
+            ):
+                field, pattern = "cashback_categories", r"(\d{1,2})\s+категори[ийя]"
+            elif "cashback_amount" in pending and (
+                "предельный размер поощрения (в отчетном периоде)" in content
+                and "начисленных в отчетном периоде" in content
+            ):
+                field, pattern = "cashback_amount", f"({COUNT})"
+            else:
+                continue
+            for table in page.extract_tables():
+                for row in table:
+                    cells = [clean(cell) for cell in row if cell and clean(cell)]
+                    if len(cells) < 2 or cells[0] != "«Мультикарта»":
+                        continue
+                    match = re.fullmatch(pattern, cells[1], re.I)
+                    if not match:
+                        continue
+                    fragment = f"Правила «Мультибонус», стр. {page.page_number}. «Мультикарта»: {cells[1]}."
+                    value = (
+                        evidence(f"{match[1]} на стандартных условиях", fragment)
+                        if field == "cashback_categories"
+                        else cashback_size("", f"до {match[1]} ₽ за отчётный период", fragment)
+                    )
+                    update_from_source(result, {field: value}, source)
+                    pending.discard(field)
+                    break
+                if field not in pending:
+                    break
+            if not pending:
+                break
+    return result
+
+
 def update_from_source(result, values, url):
     if values:
         result["cells"].update({key: {**value, "source": url} for key, value in values.items()})
@@ -644,10 +702,19 @@ def complete_published_tariffs(bank_id, result, keys, now):
             update_from_source(result, {"service": evidence(f"{service[1]} за обслуживание карты", service[0])}, directory)
     if publication is None or (bank_id == "vtb" and "issue" not in keys):
         return result
-    _, _, document = verified_fetch(document_bank, publication.url, headers=PUBLIC_SITE_HEADERS)
+    file_url = publication.url
+    try:
+        _, _, document = verified_fetch(document_bank, file_url, headers=PUBLIC_SITE_HEADERS)
+    except (TimeoutError, URLError) as exc:
+        path = urlsplit(file_url).path
+        if (bank_id != "vtb" or not path.startswith("/media-files/vtb.ru/")
+                or not is_source_timeout(exc)):
+            raise
+        file_url = urljoin("https://rabota.vtb.ru", path)
+        _, _, document = verified_fetch(document_bank, file_url, headers=PUBLIC_SITE_HEADERS)
     if bank_id == "vtb" and document.startswith(b"PK"):
         issue = vtb_package_issue(document, publication)
-        return update_from_source(result, {"issue": evidence(*issue)} if issue else {}, publication.url)
+        return update_from_source(result, {"issue": evidence(*issue)} if issue else {}, file_url)
     if bank_id == "alfa" and document.startswith(b"%PDF"):
         values, source = alfa_card_fees(document, publication)
         return update_from_source(result, {key: evidence(*fee) for key, fee in values.items() if key in keys}, source)
@@ -676,7 +743,13 @@ def complete_program_cashback(bank_id, result, keys, now):
             return update_from_source(result, values, source)
         return result
     source = VTB_CASHBACK_PROGRAM if bank_id == "vtb" else ALFA_CASHBACK_PROGRAM
-    _, headers, data = verified_fetch(bank, source, headers=PUBLIC_SITE_HEADERS)
+    try:
+        _, headers, data = verified_fetch(bank, source, headers=PUBLIC_SITE_HEADERS)
+    except (TimeoutError, URLError) as exc:
+        if bank_id != "vtb" or not is_source_timeout(exc):
+            raise
+        logger.warning("Тайм-аут при подключении к %s, проверяем Правила «Мультибонус»", source)
+        return complete_vtb_cashback_document(bank, result, CASHBACK_KEYS.intersection(keys))
     if headers.get("content-type", "").split(";", 1)[0].lower() != "text/html":
         return result
     values = {key: value for key, value in program_cashback_values(bank_id, visible_html(data)).items() if key in keys}
@@ -712,6 +785,8 @@ def missing_result(bank, keys, issue="Сайт банка недоступен")
 
 
 async def collect_bank(browser, bank, keys, now):
+    from playwright.async_api import TimeoutError as BrowserTimeoutError
+
     context = await browser.new_context(locale="ru-RU", service_workers="block")
     use_verified_transport = False
     connections = asyncio.Semaphore(4)
@@ -755,6 +830,9 @@ async def collect_bank(browser, bank, keys, now):
     try:
         try:
             landing = await read_html(context, bank, bank.url)
+        except BrowserTimeoutError:
+            logger.warning("Тайм-аут при открытии %s", bank.url)
+            return missing_result(bank, keys, "Истекло время ожидания ответа от сайта банка")
         except SourceHTTPError as exc:
             return missing_result(bank, keys, str(exc))
         except Exception as exc:
@@ -817,6 +895,10 @@ async def collect_direct_sources(bank_id, keys, now):
             result = await asyncio.to_thread(complete_published_tariffs, bank_id, result, keys, now)
     except HTTPError as exc:
         logger.warning("Источник тарифов %s вернул HTTP %s", bank.name, exc.code)
+    except (TimeoutError, URLError) as exc:
+        logger.warning("Не удалось подключиться к источнику тарифов %s: %s", bank.name, exc)
+        if is_source_timeout(exc):
+            result["issue"] = "Истекло время ожидания ответа от источника тарифов"
     except Exception:
         logger.exception("Не удалось прочитать тарифы %s", bank.name)
 
@@ -824,6 +906,10 @@ async def collect_direct_sources(bank_id, keys, now):
         return await asyncio.to_thread(complete_program_cashback, bank_id, result, keys, now)
     except HTTPError as exc:
         logger.warning("Источник кешбэка %s вернул HTTP %s", bank.name, exc.code)
+    except (TimeoutError, URLError) as exc:
+        logger.warning("Не удалось подключиться к источнику кешбэка %s: %s", bank.name, exc)
+        if is_source_timeout(exc) and not result["issue"]:
+            result["issue"] = "Истекло время ожидания ответа от источника кешбэка"
     except Exception:
         logger.exception("Не удалось прочитать условия кешбэка %s", bank.name)
     return result
@@ -901,6 +987,9 @@ async def collect_live(bank_ids, keys, now):
             outcome["cells"].update(confirmed[bank_id])
             merge_cashback_amount(outcome, direct_results[bank_id])
             outcome["sources"] = distinct(outcome["sources"] + direct_results[bank_id]["sources"])
+            issue = direct_results[bank_id]["issue"]
+            if issue and any(outcome["cells"][key]["status"] == "unavailable" for key in remaining[bank_id]):
+                outcome["issue"] = issue
         direct_results[bank_id] = outcome
     return {bank_id: direct_results[bank_id] for bank_id in bank_ids}
 

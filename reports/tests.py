@@ -1,7 +1,8 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import URLError
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -11,7 +12,8 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from card_sources import (BANKS, TBANK_TARIFF_HELP, Snapshot, collect, complete_tbank_tariffs,
+from card_sources import (BANKS, TBANK_TARIFF_HELP, VTB_CASHBACK_RULES, Snapshot, collect,
+                          complete_program_cashback, complete_published_tariffs, complete_tbank_tariffs,
                           allowed_url, document_links, evidence, extract, missing_result, program_cashback_values,
                           tbank_cashback_values)
 from tariff_documents import select_publication
@@ -36,6 +38,49 @@ class ExtractionTests(TestCase):
                                          lambda url: allowed_url(url, BANKS["vtb"]))
         self.assertEqual(publication.url, "https://www.vtb.ru/files/t_pbu_05_12_2026.xlsx")
         self.assertEqual(publication.effective, date(2026, 12, 5))
+
+    def test_vtb_downloads_the_same_dated_tariff_from_its_document_host(self):
+        primary = "https://www.vtb.ru/media-files/vtb.ru/t_pbu_05_12_2026.xlsx"
+        mirror = primary.replace("www.vtb.ru", "rabota.vtb.ru", 1)
+        directory = f'<a href="{primary}">По пакетам банковских услуг. Действует с 05.12.2026</a>'
+        now = datetime(2026, 12, 6, tzinfo=ZoneInfo("Europe/Moscow"))
+        with patch("card_sources.verified_fetch", side_effect=[
+            (200, {"content-type": "text/html"}, directory.encode()),
+            URLError(TimeoutError()),
+            (200, {}, b"PK"),
+        ]) as fetch, patch("card_sources.vtb_package_issue", return_value=("0 ₽", "Тариф ВТБ")) as parse:
+            result = complete_published_tariffs(
+                "vtb", missing_result(BANKS["vtb"], ["issue"]), ["issue"], now,
+            )
+        self.assertEqual([call.args[1] for call in fetch.call_args_list][1:], [primary, mirror])
+        self.assertEqual(parse.call_args.args[1].effective, date(2026, 12, 5))
+        self.assertEqual(result["cells"]["issue"]["source"], mirror)
+
+    def test_vtb_loyalty_pdf_recovers_categories_and_cap_after_timeout(self):
+        cover = Mock(page_number=1)
+        cover.extract_text.return_value = "Правила программы лояльности «Мультибонус» Банка ВТБ"
+        caps = Mock(page_number=25)
+        caps.extract_text.return_value = (
+            "Начисленных в Отчетном периоде. Предельный размер Поощрения (в Отчетном периоде)"
+        )
+        caps.extract_tables.return_value = [[["«Привилегия-Мультикарта»", "30 000"], ["«Мультикарта»", "3 000"]]]
+        categories = Mock(page_number=27)
+        categories.extract_text.return_value = (
+            "Предельное количество одновременно действующих Категорий. Стандартные условия."
+        )
+        categories.extract_tables.return_value = [[["«Мультикарта»", "3 Категории", "Дополнительная 1 категория"]]]
+        keys = ["cashback_categories", "cashback_amount"]
+        with patch("card_sources.verified_fetch", side_effect=[
+            URLError(TimeoutError()), (200, {}, b"%PDF"),
+        ]) as fetch, patch("pdfplumber.open") as reader:
+            reader.return_value.__enter__.return_value.pages = [cover, caps, categories]
+            result = complete_program_cashback("vtb", missing_result(BANKS["vtb"], keys), keys, timezone.now())
+        self.assertEqual(fetch.call_args.args[1], VTB_CASHBACK_RULES)
+        self.assertEqual(result["cells"]["cashback_categories"]["value"], "3 на стандартных условиях")
+        amount = result["cells"]["cashback_amount"]
+        self.assertEqual(amount["status"], "unconfirmed")
+        self.assertEqual(amount["limit"], "до 3 000 ₽ за отчётный период")
+        self.assertEqual(amount["source"], VTB_CASHBACK_RULES + "#page=25")
 
     def test_alfa_tariff_directory_uses_the_dated_universal_card_edition(self):
         directory = "https://alfabank.ru/retail/tariffs/"
