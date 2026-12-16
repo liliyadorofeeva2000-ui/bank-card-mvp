@@ -17,6 +17,7 @@ from django.views.decorators.http import require_POST
 from card_sources import ACTIVE_BANKS, BANKS, PARAMETERS, REPORT_PARAMETER_LABELS
 from .forms import HistoryFilter, PhoneForm, RegistrationForm
 from .models import Report, ReportEvent
+from .sheets import destination
 from .services import DAILY_LIMIT, available, reserve
 
 
@@ -184,6 +185,7 @@ def report(request, pk):
         for key in job.parameters
     ]
     return render(request, "reports/report.html", {
+        "can_export": bool(destination(request.user)) and job.state == Report.State.SAVED,
         "job": job, "columns": columns, "rows": rows, **report_selection(job),
     })
 
