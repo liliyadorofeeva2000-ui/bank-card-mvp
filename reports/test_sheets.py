@@ -76,6 +76,22 @@ class SheetsTests(TestCase):
         self.assertNotContains(self.client.get(reverse("report", args=[self.job.pk])), "data-export")
         self.http.assert_not_called()
 
+    def test_amvera_targets_without_quotes(self):
+        os.environ["GOOGLE_SHEET_TARGETS"] = f"{self.owner.username[1:]}=demo,70000000001=p2"
+        self.reply()
+        self.assertContains(self.client.get(reverse("report", args=[self.job.pk])), "data-export")
+        self.assertEqual(self.client.post(self.url).status_code, 200)
+        self.assertEqual(json.loads(self.http.call_args.args[0].data)["target"], "demo")
+
+    def test_amvera_targets_reject_invalid_or_duplicate_entries(self):
+        number = self.owner.username[1:]
+        for value in (f"{number}=demo,70000000001=demo", f"{number}=demo,{number}=p2",
+                      f"{number}=demo,invalid=p2", f"{number}=demo,70000000001"):
+            with self.subTest(value=value):
+                os.environ["GOOGLE_SHEET_TARGETS"] = value
+                self.assertEqual(self.client.post(self.url).status_code, 403)
+        self.http.assert_not_called()
+
     def test_unfinished(self):
         Report.objects.update(state="running")
         self.assertEqual(self.client.post(self.url).status_code,404)

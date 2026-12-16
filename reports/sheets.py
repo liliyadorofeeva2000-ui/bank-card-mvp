@@ -20,7 +20,17 @@ from .models import Report, ReportEvent
 
 def destination(user):
     try:
-        targets = json.loads(os.getenv("GOOGLE_SHEET_TARGETS", "{}"))
+        raw_targets = os.getenv("GOOGLE_SHEET_TARGETS", "").strip()
+        if raw_targets.startswith("{"):
+            targets = json.loads(raw_targets)
+        else:
+            targets = {}
+            for entry in raw_targets.split(","):
+                number, _, target = entry.strip().partition("=")
+                phone = f"+{number}"
+                if not re.fullmatch(r"\+[1-9][0-9]{9,14}", phone) or phone in targets:
+                    return None
+                targets[phone] = target
         if not isinstance(targets, dict) or not all(
             isinstance(t, str) and re.fullmatch("[a-z0-9_]{1,24}", t)
             for t in targets.values()
