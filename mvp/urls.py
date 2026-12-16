@@ -1,7 +1,7 @@
 from django.http import HttpResponse
 from django.urls import path
 
-from reports import views
+from reports import sheets, views
 
 
 def health(request):
@@ -17,6 +17,7 @@ urlpatterns = [
     path("reports/", views.history, name="history"),
     path("reports/new/", views.start_report, name="start_report"),
     path("reports/<uuid:pk>/", views.report, name="report"),
+    path("reports/<uuid:pk>/export/", sheets.export, name="export_sheet"),
     path("reports/<uuid:pk>/status/", views.report_status, name="report_status"),
     path("metrics/", views.metrics, name="metrics"),
 ]
