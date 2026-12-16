@@ -41,6 +41,14 @@
     </tbody>
   </table>
 </div>
+{% if can_export %}
+<form method="post" action="{% url 'export_sheet' job.pk %}" data-export class="history">
+  {% csrf_token %}
+  <button type="submit" class="button">Выгрузить в Google Таблицы</button>
+  <span role="status" aria-live="polite"></span>
+  <a hidden target="_blank" rel="noopener noreferrer">Открыть Google Таблицу ↗</a>
+</form>
+{% endif %}
 <section class="history">
   <h2>Источники по банкам</h2>
   <p class="source-note">Для открытия и проверки ссылок рекомендуем Яндекс Браузер.</p>
