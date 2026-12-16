@@ -49,3 +49,40 @@ if (progress) {
     }
     window.setTimeout(poll, 900);
 }
+
+const exportForm = document.querySelector("[data-export]");
+if (exportForm) {
+    exportForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = exportForm.querySelector("button");
+        const message = exportForm.querySelector("[role=status]");
+        const link = exportForm.querySelector("a");
+        if (button.disabled) return;
+        button.disabled = true;
+        button.textContent = "Выгружаем…";
+        message.textContent = "";
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 45000);
+        try {
+            const response = await fetch(exportForm.action, {
+                method: "POST", body: new FormData(exportForm), signal: controller.signal,
+                mode: "same-origin"
+            });
+            if (!response.ok || response.redirected) throw new Error();
+            const data = await response.json();
+            if (!data.ok) throw new Error();
+            link.href = data.url;
+            link.hidden = false;
+            button.style.display = "none";
+            message.textContent = data.status === "export_duplicate"
+                ? "Этот отчёт уже выгружен. " : "Отчёт выгружен. ";
+            link.focus();
+        } catch {
+            button.disabled = false;
+            button.textContent = "Повторить выгрузку";
+            message.textContent = " Не удалось подтвердить выгрузку. Отчёт сохранён в «Сигнале».";
+        } finally {
+            clearTimeout(timer);
+        }
+    });
+}
